@@ -263,6 +263,9 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
               {diagnostic.resolvedHttpUrl && (
                 <p className="text-[11px] font-mono text-slate-400 break-all">
                   Target: {diagnostic.resolvedHttpUrl}
+                  {diagnostic.transportMode === 'android-bridge'
+                    ? ' (Native Android Bridge)'
+                    : ' (Direct)'}
                 </p>
               )}
             </div>

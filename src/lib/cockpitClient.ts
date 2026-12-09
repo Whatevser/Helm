@@ -5,15 +5,52 @@ import {
   JournalSeverity,
   LiveJournalEntry,
   LiveSystemSnapshot,
+  TransportMode,
 } from '../types/cockpit';
+
+interface HelmAndroidBridgeApi {
+  isAvailable?: () => boolean;
+  getLoopbackBaseUrl?: () => string;
+  getBridgeToken?: () => string;
+  configureTarget?: (
+    targetBaseUrl: string,
+    proxyBasicAuthHeader: string,
+    cockpitTargetHeader: string,
+    allowSelfSignedTls: boolean
+  ) => string;
+  clearSession?: () => void;
+  getLastUpstreamError?: () => string;
+}
 
 declare global {
   interface Window {
+    HelmAndroidBridge?: HelmAndroidBridgeApi;
     HelmAndroidAuth?: {
       setBasicAuth?: (host: string, username: string, password: string) => void;
       clearBasicAuth?: () => void;
     };
   }
+}
+
+interface ActiveAndroidBridge {
+  baseUrl: string;
+  token: string;
+  api: HelmAndroidBridgeApi;
+}
+
+export function getActiveAndroidBridge(): ActiveAndroidBridge | null {
+  if (typeof window === 'undefined') return null;
+  const api = window.HelmAndroidBridge;
+  if (!api?.isAvailable?.()) return null;
+  const baseUrl = (api.getLoopbackBaseUrl?.() || '').replace(/\/+$/, '');
+  const token = api.getBridgeToken?.() || '';
+  if (!baseUrl.startsWith('http://127.0.0.1:') || !token) return null;
+  return { baseUrl, token, api };
+}
+
+export function clearNativeBridgeSession(): void {
+  const active = getActiveAndroidBridge();
+  active?.api.clearSession?.();
 }
 
 export function encodeBasicAuth(username: string, password: string): string {
@@ -72,33 +109,91 @@ export function buildCockpitWebSocketUrl(
 }
 
 /**
- * Registers HTTP Basic Auth credentials with the native Android WebView bridge
- * (injected in the Android APK build) so proxied plugin frames & WebSockets
- * automatically answer Android WebView HTTP Basic Auth challenges.
+ * Registers HTTP Basic Auth credentials with the legacy WebView auth handler
+ * and configures the native 127.0.0.1 loopback bridge when running inside the Android APK.
  */
 export function syncNativeAndroidProxyAuth(host: HostConnection): void {
-  const bridge = typeof window !== 'undefined' ? window.HelmAndroidAuth : undefined;
-  if (!bridge) return;
-
-  if (host.proxy?.enabled && host.proxy.authEnabled && isValidProxyUrl(host.proxy.url)) {
-    try {
-      const parsed = new URL(normalizeProxyUrl(host.proxy.url));
-      bridge.setBasicAuth?.(parsed.host, host.proxy.username, host.proxy.password);
-      return;
-    } catch {
-      // ignore invalid URL
+  const authBridge = typeof window !== 'undefined' ? window.HelmAndroidAuth : undefined;
+  if (authBridge) {
+    if (host.proxy?.enabled && host.proxy.authEnabled && isValidProxyUrl(host.proxy.url)) {
+      try {
+        const parsed = new URL(normalizeProxyUrl(host.proxy.url));
+        authBridge.setBasicAuth?.(parsed.host, host.proxy.username, host.proxy.password);
+      } catch {
+        authBridge.clearBasicAuth?.();
+      }
+    } else {
+      authBridge.clearBasicAuth?.();
     }
   }
-  bridge.clearBasicAuth?.();
+}
+
+function configureAndroidBridge(host: HostConnection): {
+  mode: TransportMode;
+  httpBaseUrl: string;
+  wsUrl: string;
+  bridgeToken?: string;
+  api?: HelmAndroidBridgeApi;
+  configError?: string;
+} {
+  const directHttpBase = buildCockpitBaseUrl(host);
+  const directWsUrl = buildCockpitWebSocketUrl(host);
+  const active = getActiveAndroidBridge();
+
+  if (!active) {
+    return {
+      mode: 'direct',
+      httpBaseUrl: directHttpBase,
+      wsUrl: directWsUrl,
+    };
+  }
+
+  const proxyBasicAuth =
+    host.proxy?.enabled && host.proxy.authEnabled && host.proxy.username
+      ? encodeBasicAuth(host.proxy.username, host.proxy.password)
+      : '';
+  const targetHeader =
+    host.proxy?.enabled && host.proxy.forwardTargetHeader
+      ? buildUpstreamCockpitUrl(host)
+      : '';
+
+  const res = active.api.configureTarget?.(
+    directHttpBase,
+    proxyBasicAuth,
+    targetHeader,
+    Boolean(host.allowSelfSignedTls)
+  );
+
+  if (res && res !== 'ok') {
+    return {
+      mode: 'android-bridge',
+      httpBaseUrl: active.baseUrl,
+      wsUrl: `${active.baseUrl.replace(/^http:\/\//i, 'ws://')}/cockpit/socket?_helm_tok=${encodeURIComponent(active.token)}`,
+      bridgeToken: active.token,
+      api: active.api,
+      configError: res,
+    };
+  }
+
+  return {
+    mode: 'android-bridge',
+    httpBaseUrl: active.baseUrl,
+    wsUrl: `${active.baseUrl.replace(/^http:\/\//i, 'ws://')}/cockpit/socket?_helm_tok=${encodeURIComponent(active.token)}`,
+    bridgeToken: active.token,
+    api: active.api,
+  };
 }
 
 function buildRequestHeaders(
   host: HostConnection,
-  mode: 'proxy-gate' | 'cockpit-login' | 'session'
+  mode: 'cockpit-login' | 'session',
+  bridgeToken?: string
 ): Record<string, string> {
-  const headers: Record<string, string> = {
-    'X-Requested-With': 'HelmCockpitClient',
-  };
+  const headers: Record<string, string> = {};
+
+  if (bridgeToken) {
+    headers['X-Helm-Bridge-Token'] = bridgeToken;
+  }
 
   if (host.proxy?.enabled && host.proxy.forwardTargetHeader) {
     headers['X-Cockpit-Target'] = buildUpstreamCockpitUrl(host);
@@ -108,12 +203,8 @@ function buildRequestHeaders(
     host.proxy?.enabled && host.proxy.authEnabled && host.proxy.username
   );
 
-  if (mode === 'proxy-gate' && hasProxyAuth) {
-    headers['Authorization'] = encodeBasicAuth(host.proxy.username, host.proxy.password);
-    return headers;
-  }
-
   if (mode === 'cockpit-login') {
+    headers['X-Superuser'] = 'any';
     if (hasProxyAuth) {
       headers['Authorization'] = encodeBasicAuth(host.proxy.username, host.proxy.password);
       if (!host.proxy.useSameCredsForCockpit && host.username) {
@@ -134,6 +225,7 @@ function buildRequestHeaders(
 
 export interface AuthHandshakeResult {
   ok: boolean;
+  transportMode: TransportMode;
   cockpitVersion?: string;
   loggedInUser?: string;
   resolvedHttpUrl: string;
@@ -149,6 +241,7 @@ export async function authenticateCockpitHost(host: HostConnection): Promise<Aut
   if (!isValidHostnameInput(host.hostname)) {
     return {
       ok: false,
+      transportMode: 'direct',
       resolvedHttpUrl,
       resolvedWsUrl,
       errorTitle: 'Invalid host address',
@@ -159,6 +252,7 @@ export async function authenticateCockpitHost(host: HostConnection): Promise<Aut
   if (host.proxy?.enabled && !isValidProxyUrl(host.proxy.url)) {
     return {
       ok: false,
+      transportMode: 'direct',
       resolvedHttpUrl,
       resolvedWsUrl,
       errorTitle: 'Invalid proxy URL',
@@ -167,23 +261,53 @@ export async function authenticateCockpitHost(host: HostConnection): Promise<Aut
   }
 
   syncNativeAndroidProxyAuth(host);
+  const transport = configureAndroidBridge(host);
+
+  if (transport.configError) {
+    return {
+      ok: false,
+      transportMode: transport.mode,
+      resolvedHttpUrl,
+      resolvedWsUrl,
+      errorTitle: 'Android Bridge Configuration Error',
+      errorDetail: transport.configError,
+    };
+  }
 
   const isMixedContent =
+    transport.mode === 'direct' &&
     typeof window !== 'undefined' &&
     window.location.protocol === 'https:' &&
     resolvedHttpUrl.startsWith('http://');
 
   const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), 8000);
+  const timer = window.setTimeout(() => controller.abort(), 12000);
 
   try {
-    const loginRes = await fetch(`${resolvedHttpUrl}/cockpit/login`, {
+    const loginRes = await fetch(`${transport.httpBaseUrl}/cockpit/login`, {
       method: 'GET',
-      headers: buildRequestHeaders(host, 'cockpit-login'),
+      headers: buildRequestHeaders(host, 'cockpit-login', transport.bridgeToken),
       credentials: 'include',
       mode: 'cors',
       signal: controller.signal,
     });
+
+    if (loginRes.status === 502) {
+      const nativeErr =
+        transport.api?.getLastUpstreamError?.() ||
+        (await loginRes.text().catch(() => '')).trim();
+      const isTlsErr = /ssl|cert|handshake|trust|pkix/i.test(nativeErr);
+      return {
+        ok: false,
+        transportMode: transport.mode,
+        resolvedHttpUrl,
+        resolvedWsUrl,
+        errorTitle: isTlsErr ? 'TLS Certificate Rejected' : 'Upstream Connection Failed',
+        errorDetail: isTlsErr
+          ? `${nativeErr}. Enable "Allow Self-Signed HTTPS Certificate" in this host's settings if Cockpit uses its default certificate.`
+          : nativeErr || `Android bridge could not reach ${resolvedHttpUrl}.`,
+      };
+    }
 
     if (loginRes.status === 401) {
       const wwwAuth = loginRes.headers.get('www-authenticate') || '';
@@ -194,6 +318,7 @@ export async function authenticateCockpitHost(host: HostConnection): Promise<Aut
       if (host.proxy?.enabled && host.proxy.authEnabled && !looksLikeCockpit) {
         return {
           ok: false,
+          transportMode: transport.mode,
           resolvedHttpUrl,
           resolvedWsUrl,
           errorTitle: 'HTTPS Proxy Authentication Failed (401)',
@@ -204,28 +329,33 @@ export async function authenticateCockpitHost(host: HostConnection): Promise<Aut
 
       return {
         ok: false,
+        transportMode: transport.mode,
         resolvedHttpUrl,
         resolvedWsUrl,
         errorTitle: 'Cockpit Login Rejected (401)',
         errorDetail:
-          'Cockpit rejected the Linux username or password. Check credentials and PAM/Basic auth configuration.',
+          'Cockpit rejected the Linux username or password. Check credentials and PAM login access on the server.',
       };
     }
 
     if (loginRes.status === 403) {
       return {
         ok: false,
+        transportMode: transport.mode,
         resolvedHttpUrl,
         resolvedWsUrl,
         errorTitle: 'Access Forbidden (403)',
         errorDetail:
-          'Cockpit or the reverse proxy denied access. Verify Origins in /etc/cockpit/cockpit.conf.',
+          transport.mode === 'android-bridge'
+            ? 'Cockpit or the reverse proxy denied access to /cockpit/login.'
+            : 'Cockpit denied cross-origin access. Run inside the Android APK or add this origin to /etc/cockpit/cockpit.conf.',
       };
     }
 
     if (!loginRes.ok) {
       return {
         ok: false,
+        transportMode: transport.mode,
         resolvedHttpUrl,
         resolvedWsUrl,
         errorTitle: `Endpoint Returned HTTP ${loginRes.status}`,
@@ -241,7 +371,8 @@ export async function authenticateCockpitHost(host: HostConnection): Promise<Aut
 
     return {
       ok: true,
-      cockpitVersion: payload.version || 'Unknown',
+      transportMode: transport.mode,
+      cockpitVersion: payload.version || loginRes.headers.get('x-cockpit-version') || 'Unknown',
       loggedInUser: payload.user || payload.name || host.username,
       resolvedHttpUrl,
       resolvedWsUrl,
@@ -251,30 +382,38 @@ export async function authenticateCockpitHost(host: HostConnection): Promise<Aut
     if (isAbort) {
       return {
         ok: false,
+        transportMode: transport.mode,
         resolvedHttpUrl,
         resolvedWsUrl,
         errorTitle: 'Connection Timed Out',
-        errorDetail: `No response from ${resolvedHttpUrl}/cockpit/login within 8 seconds.`,
+        errorDetail: `No response from ${resolvedHttpUrl}/cockpit/login within 12 seconds.`,
       };
     }
 
     if (isMixedContent) {
       return {
         ok: false,
+        transportMode: transport.mode,
         resolvedHttpUrl,
         resolvedWsUrl,
         errorTitle: 'Blocked Unencrypted HTTP (Mixed Content)',
         errorDetail:
-          'Web preview runs on HTTPS and blocks plain http:// requests. Enable an HTTPS Proxy for this host or run inside the Android APK.',
+          'Web preview runs on HTTPS and blocks plain http:// requests. Use the Android APK or an HTTPS proxy.',
       };
     }
 
+    const nativeErr = transport.api?.getLastUpstreamError?.();
     return {
       ok: false,
+      transportMode: transport.mode,
       resolvedHttpUrl,
       resolvedWsUrl,
       errorTitle: 'Could Not Reach Cockpit Endpoint',
-      errorDetail: `Failed to reach ${resolvedHttpUrl}. Check network reachability, TLS certificate trust, and Cockpit Origins/CORS headers.`,
+      errorDetail:
+        nativeErr ||
+        (transport.mode === 'android-bridge'
+          ? `Native Android bridge failed to reach ${resolvedHttpUrl}. Verify WireGuard routing and port ${host.port}.`
+          : `Failed to reach ${resolvedHttpUrl}. Direct browser access is blocked by Cockpit CORS/Origin rules unless running inside the Android APK.`),
     };
   } finally {
     window.clearTimeout(timer);
@@ -304,24 +443,32 @@ function extractKeywords(raw: RawManifestEntry['keywords']): string[] {
   return out;
 }
 
-function resolvePluginEntryUrl(baseUrl: string, pkgName: string, entryPath: string): string {
+function resolvePluginEntryUrl(
+  baseUrl: string,
+  pkgName: string,
+  entryPath: string,
+  bridgeToken?: string
+): string {
   const cleanPath = entryPath.replace(/^\/+/, '');
   if (cleanPath.startsWith('http://') || cleanPath.startsWith('https://')) {
     return cleanPath;
   }
   const finalPath = cleanPath || 'index.html';
-  return `${baseUrl}/cockpit/@localhost/${encodeURIComponent(pkgName)}/${finalPath}`;
+  const rawUrl = `${baseUrl}/cockpit/@localhost/${encodeURIComponent(pkgName)}/${finalPath}`;
+  if (!bridgeToken) return rawUrl;
+  const joiner = rawUrl.includes('?') ? '&' : '?';
+  return `${rawUrl}${joiner}_helm_tok=${encodeURIComponent(bridgeToken)}`;
 }
 
 export async function discoverCockpitPlugins(
   host: HostConnection
 ): Promise<DiscoveredPlugin[]> {
-  const baseUrl = buildCockpitBaseUrl(host);
-  const headers = buildRequestHeaders(host, 'session');
+  const transport = configureAndroidBridge(host);
+  const headers = buildRequestHeaders(host, 'session', transport.bridgeToken);
 
   const urls = [
-    `${baseUrl}/cockpit/manifests.json`,
-    `${baseUrl}/cockpit/@localhost/manifests.json`,
+    `${transport.httpBaseUrl}/cockpit/manifests.json`,
+    `${transport.httpBaseUrl}/cockpit/@localhost/manifests.json`,
   ];
 
   let manifests: Record<string, RawPackageManifest> | null = null;
@@ -365,7 +512,7 @@ export async function discoverCockpitPlugins(
           section,
           label,
           path,
-          url: resolvePluginEntryUrl(baseUrl, pkgName, path),
+          url: resolvePluginEntryUrl(transport.httpBaseUrl, pkgName, path, transport.bridgeToken),
           order: typeof entry.order === 'number' ? entry.order : 100,
           keywords: extractKeywords(entry.keywords),
         });
@@ -428,11 +575,13 @@ export class CockpitSocketSession {
     }
   ): Promise<void> {
     return new Promise((resolve, reject) => {
-      const wsUrl = buildCockpitWebSocketUrl(host);
+      const transport = configureAndroidBridge(host);
+      const displayWsUrl = buildCockpitWebSocketUrl(host);
       this.readyWaiters.push({ resolve, reject });
 
       try {
-        this.ws = new WebSocket(wsUrl, ['cockpit1']);
+        this.ws = new WebSocket(transport.wsUrl, ['cockpit1']);
+        this.ws.binaryType = 'arraybuffer';
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Unable to construct WebSocket';
         this.flushReadyError(new Error(msg));
@@ -442,12 +591,15 @@ export class CockpitSocketSession {
 
       const openTimeout = window.setTimeout(() => {
         if (!this.ready) {
-          const err = new Error(`Timed out waiting for Cockpit bridge init on ${wsUrl}`);
+          const nativeErr = transport.api?.getLastUpstreamError?.();
+          const err = new Error(
+            nativeErr || `Timed out waiting for Cockpit bridge init on ${displayWsUrl}`
+          );
           this.flushReadyError(err);
           callbacks.onError?.(err.message);
           this.close();
         }
-      }, 8000);
+      }, 10000);
 
       this.ws.onopen = () => {
         this.sendControl({
@@ -457,18 +609,17 @@ export class CockpitSocketSession {
         });
       };
 
-      this.ws.onmessage = (event) => {
-        if (typeof event.data !== 'string') return;
-        const nl = event.data.indexOf('\n');
+      const dispatchFrame = (rawFrame: string) => {
+        const nl = rawFrame.indexOf('\n');
         if (nl === -1) return;
 
-        const channel = event.data.slice(0, nl);
-        const payload = event.data.slice(nl + 1);
+        const channel = rawFrame.slice(0, nl);
+        const payload = rawFrame.slice(nl + 1);
 
         if (channel === '') {
           try {
             const ctrl = JSON.parse(payload) as Record<string, unknown>;
-            this.handleControlFrame(ctrl, openTimeout, callbacks.onReady);
+            this.handleControlFrame(ctrl, openTimeout, callbacks.onReady, callbacks.onError);
           } catch {
             // ignore malformed control frame
           }
@@ -479,9 +630,20 @@ export class CockpitSocketSession {
         handler?.onData(payload);
       };
 
+      this.ws.onmessage = (event) => {
+        if (typeof event.data === 'string') {
+          dispatchFrame(event.data);
+        } else if (event.data instanceof ArrayBuffer) {
+          dispatchFrame(new TextDecoder().decode(event.data));
+        } else if (event.data instanceof Blob) {
+          event.data.text().then(dispatchFrame).catch(() => {});
+        }
+      };
+
       this.ws.onerror = () => {
         window.clearTimeout(openTimeout);
-        const msg = `WebSocket error connecting to ${wsUrl}`;
+        const nativeErr = transport.api?.getLastUpstreamError?.();
+        const msg = nativeErr || `WebSocket error connecting to ${displayWsUrl}`;
         if (!this.ready) {
           this.flushReadyError(new Error(msg));
         }
@@ -491,7 +653,8 @@ export class CockpitSocketSession {
       this.ws.onclose = (ev) => {
         window.clearTimeout(openTimeout);
         this.ready = false;
-        const reason = ev.reason || `Socket closed (code ${ev.code})`;
+        const nativeErr = transport.api?.getLastUpstreamError?.();
+        const reason = nativeErr || ev.reason || `Socket closed (code ${ev.code})`;
         this.flushReadyError(new Error(reason));
         for (const [, handler] of this.channels) {
           handler.onClose('disconnected');
@@ -505,7 +668,8 @@ export class CockpitSocketSession {
   private handleControlFrame(
     ctrl: Record<string, unknown>,
     openTimeout: number,
-    onReady?: () => void
+    onReady?: () => void,
+    onError?: (message: string) => void
   ) {
     const command = ctrl.command;
     if (command === 'init') {
@@ -524,7 +688,19 @@ export class CockpitSocketSession {
     }
 
     if (command === 'close') {
-      const ch = String(ctrl.channel ?? '');
+      const ch = typeof ctrl.channel === 'string' ? ctrl.channel : '';
+      if (!ch) {
+        window.clearTimeout(openTimeout);
+        const problem = typeof ctrl.problem === 'string' ? ctrl.problem : 'Cockpit closed session';
+        const message =
+          typeof ctrl.message === 'string' ? `${problem}: ${ctrl.message}` : problem;
+        if (!this.ready) {
+          this.flushReadyError(new Error(message));
+        }
+        onError?.(message);
+        return;
+      }
+
       const handler = this.channels.get(ch);
       if (handler) {
         this.channels.delete(ch);

@@ -18,6 +18,7 @@ export interface HostConnection {
   port: number;
   username: string;
   password: string;
+  allowSelfSignedTls?: boolean;
   proxy: HostProxyConfig;
   pinnedPluginIds: string[];
   lastConnectedAt?: number;
@@ -84,8 +85,11 @@ export type ConnectionPhase =
   | 'connected'
   | 'error';
 
+export type TransportMode = 'android-bridge' | 'direct';
+
 export interface SessionDiagnostic {
   phase: ConnectionPhase;
+  transportMode?: TransportMode;
   cockpitVersion?: string;
   loggedInUser?: string;
   errorTitle?: string;

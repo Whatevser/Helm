@@ -18,6 +18,7 @@ import { QuickJumpSheet } from './components/QuickJumpSheet';
 import { TerminalView } from './components/TerminalView';
 import {
   authenticateCockpitHost,
+  clearNativeBridgeSession,
   CockpitSocketSession,
   discoverCockpitPlugins,
 } from './lib/cockpitClient';
@@ -157,6 +158,7 @@ export default function App() {
   useEffect(() => {
     sessionRef.current?.close();
     sessionRef.current = null;
+    clearNativeBridgeSession();
     setMetrics(null);
     setCpuHistory([]);
     setMemHistory([]);
@@ -179,6 +181,7 @@ export default function App() {
       if (!auth.ok) {
         setDiagnostic({
           phase: 'error',
+          transportMode: auth.transportMode,
           errorTitle: auth.errorTitle,
           errorDetail: auth.errorDetail,
           resolvedHttpUrl: auth.resolvedHttpUrl,
@@ -189,6 +192,7 @@ export default function App() {
 
       setDiagnostic({
         phase: 'opening-socket',
+        transportMode: auth.transportMode,
         cockpitVersion: auth.cockpitVersion,
         loggedInUser: auth.loggedInUser,
         resolvedHttpUrl: auth.resolvedHttpUrl,
@@ -240,6 +244,7 @@ export default function App() {
 
         setDiagnostic({
           phase: 'connected',
+          transportMode: auth.transportMode,
           cockpitVersion: auth.cockpitVersion,
           loggedInUser: auth.loggedInUser,
           resolvedHttpUrl: auth.resolvedHttpUrl,
@@ -255,6 +260,7 @@ export default function App() {
         if (cancelled) return;
         setDiagnostic({
           phase: 'error',
+          transportMode: auth.transportMode,
           cockpitVersion: auth.cockpitVersion,
           resolvedHttpUrl: auth.resolvedHttpUrl,
           resolvedWsUrl: auth.resolvedWsUrl,

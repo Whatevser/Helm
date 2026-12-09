@@ -31,6 +31,9 @@ export const HostConnectionForm: React.FC<HostFormFieldsProps> = ({
   const [username, setUsername] = useState(initial?.username ?? '');
   const [password, setPassword] = useState(initial?.password ?? '');
   const [showCockpitPass, setShowCockpitPass] = useState(false);
+  const [allowSelfSignedTls, setAllowSelfSignedTls] = useState(
+    initial?.allowSelfSignedTls ?? false
+  );
 
   const [proxyEnabled, setProxyEnabled] = useState(initial?.proxy.enabled ?? false);
   const [proxyUrl, setProxyUrl] = useState(initial?.proxy.url ?? '');
@@ -60,6 +63,7 @@ export const HostConnectionForm: React.FC<HostFormFieldsProps> = ({
     setPort(String(initial.port));
     setUsername(initial.username);
     setPassword(initial.password);
+    setAllowSelfSignedTls(Boolean(initial.allowSelfSignedTls));
     setProxyEnabled(initial.proxy.enabled);
     setProxyUrl(initial.proxy.url);
     setProxyAuthEnabled(initial.proxy.authEnabled);
@@ -85,6 +89,7 @@ export const HostConnectionForm: React.FC<HostFormFieldsProps> = ({
       port: parsedPort,
       username: effectiveCockpitUser,
       password: effectiveCockpitPass,
+      allowSelfSignedTls,
       proxy: {
         enabled: proxyEnabled,
         url: normalizeProxyUrl(proxyUrl),
@@ -237,6 +242,18 @@ export const HostConnectionForm: React.FC<HostFormFieldsProps> = ({
           />
         </label>
       </div>
+
+      {(protocol === 'https' || (proxyEnabled && proxyUrl.trim().toLowerCase().startsWith('https://'))) && (
+        <label className="flex items-start gap-2.5 text-xs text-slate-300 cursor-pointer select-none">
+          <input
+            type="checkbox"
+            checked={allowSelfSignedTls}
+            onChange={(e) => setAllowSelfSignedTls(e.target.checked)}
+            className="mt-0.5 w-4 h-4 accent-blue-600 rounded shrink-0"
+          />
+          <span>Allow self-signed HTTPS certificate (default Cockpit TLS cert)</span>
+        </label>
+      )}
 
       {/* HTTPS Proxy + HTTP Basic Auth */}
       <div className="pt-3 border-t border-[#1E293B] space-y-3">
