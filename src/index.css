@@ -1,5 +1,4 @@
 @import "tailwindcss";
-@custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
   --font-display: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
@@ -10,6 +9,9 @@
 @layer base {
   html {
     font-family: var(--font-sans);
+    background-color: #0B0F14;
+    color: #E6EDF3;
+    color-scheme: dark;
     -webkit-tap-highlight-color: transparent;
   }
 
@@ -17,7 +19,7 @@
     font-family: var(--font-display);
   }
 
-  .dark body {
+  body {
     letter-spacing: 0.005em;
   }
 }
