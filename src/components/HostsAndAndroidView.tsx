@@ -69,7 +69,7 @@ export const HostsAndAndroidView: React.FC<HostsAndAndroidViewProps> = ({
     null
   );
 
-  const [kitTab, setKitTab] = useState<'cockpit' | 'proxy' | 'gradle' | 'network' | 'script'>('cockpit');
+  const [kitTab, setKitTab] = useState<'cockpit' | 'proxy' | 'github' | 'gradle' | 'network' | 'script'>('cockpit');
   const [copiedTab, setCopiedTab] = useState<string | null>(null);
 
   const activeHost = fleet.find((h) => h.profile.id === activeHostId) ?? fleet[0];
@@ -92,6 +92,7 @@ export const HostsAndAndroidView: React.FC<HostsAndAndroidViewProps> = ({
   const kitSnippetMap: Record<typeof kitTab, { filename: string; code: string }> = {
     cockpit: { filename: '/etc/cockpit/cockpit.conf (HTTP & Proxy ready)', code: arm64Kit.cockpitConfSnippet },
     proxy: { filename: 'Caddyfile / Nginx HTTPS Reverse Proxy', code: arm64Kit.reverseProxySnippet },
+    github: { filename: '.github/workflows/build-android-arm64.yml (included in repo)', code: arm64Kit.githubWorkflowYaml },
     gradle: { filename: 'android/app/build.gradle (arm64-v8a)', code: arm64Kit.gradleAbiSnippet },
     network: {
       filename: 'android/app/src/main/res/xml/network_security_config.xml',
@@ -418,6 +419,7 @@ export const HostsAndAndroidView: React.FC<HostsAndAndroidViewProps> = ({
                 [
                   { id: 'cockpit', label: 'cockpit.conf' },
                   { id: 'proxy', label: 'HTTPS Proxy' },
+                  { id: 'github', label: 'GitHub APK' },
                   { id: 'gradle', label: 'arm64 Gradle' },
                   { id: 'network', label: 'Android HTTP/TLS' },
                   { id: 'script', label: 'APK Script' },
