@@ -1,0 +1,65 @@
+/* Helm Mobile Fallback Stylesheet — makes raw Cockpit plugins clean and readable on phones */
+html,
+body {
+  max-width: 100vw !important;
+  overflow-x: hidden !important;
+  background-color: #0b0f14 !important;
+  color: #e6edf3 !important;
+  -webkit-text-size-adjust: 100% !important;
+}
+
+body {
+  margin: 0 !important;
+  padding: 12px 12px 84px 12px !important;
+  height: auto !important;
+  min-height: 100vh !important;
+  border-radius: 0 !important;
+  box-sizing: border-box !important;
+}
+
+.wrap,
+.container,
+.container-fluid,
+.hangar-shell,
+.pf-v5-c-page__main-section,
+.pf-v6-c-page__main-section {
+  max-width: 100% !important;
+  padding-inline: 8px !important;
+  box-sizing: border-box !important;
+}
+
+button,
+input,
+select,
+textarea,
+a.btn {
+  min-height: 40px;
+  font-size: 15px !important;
+}
+
+.table-wrap,
+.table-responsive {
+  overflow-x: auto !important;
+  -webkit-overflow-scrolling: touch !important;
+  max-width: 100% !important;
+}
+
+nav,
+.nav,
+.nav-pills,
+.nav-tabs,
+.pf-v5-c-tabs__list,
+.pf-v6-c-tabs__list {
+  flex-wrap: nowrap !important;
+  overflow-x: auto !important;
+  -webkit-overflow-scrolling: touch !important;
+  scrollbar-width: none;
+}
+
+dialog[open],
+.modal-dialog,
+.pf-v5-c-modal-box,
+.pf-v6-c-modal-box {
+  max-width: calc(100vw - 16px) !important;
+  margin: 8px auto !important;
+}

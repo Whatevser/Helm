@@ -1,20 +1,41 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ChevronRight,
+  Globe,
   Layers,
+  Menu,
   Pin,
   PinOff,
   RefreshCw,
   Search,
-  ZoomIn,
+  Smartphone,
 } from 'lucide-react';
+import {
+  closeNativePlugin,
+  execNativePluginAction,
+  isNativePluginRuntimeAvailable,
+  openNativePlugin,
+  reloadNativePlugin,
+  setNativePluginOverlayVisible,
+  setNativePluginRenderMode,
+  subscribeNativeBackPress,
+  subscribeNativeDrawerOpen,
+  subscribePluginSnapshots,
+} from '../lib/pluginRuntime';
 import {
   ConnectionPhase,
   DiscoveredPlugin,
   HostConnection,
+  NavTabId,
 } from '../types/cockpit';
-import { BottomSheet } from './BottomSheet';
+import {
+  PluginRenderMode,
+  SemanticPluginAction,
+  SemanticPluginSnapshot,
+} from '../types/semanticPlugin';
+import { PluginQuickDrawer } from './PluginQuickDrawer';
+import { SemanticPluginRenderer } from './SemanticPluginRenderer';
 
 interface PluginsViewProps {
   host: HostConnection;
@@ -26,9 +47,8 @@ interface PluginsViewProps {
   onTogglePin: (pluginId: string) => void;
   onRefreshManifests: () => void;
   onReconnect: () => void;
+  onNavigateTab: (tab: NavTabId) => void;
 }
-
-const SCALE_OPTIONS = [1, 0.85, 0.75, 0.65] as const;
 
 export const PluginsView: React.FC<PluginsViewProps> = ({
   host,
@@ -40,13 +60,18 @@ export const PluginsView: React.FC<PluginsViewProps> = ({
   onTogglePin,
   onRefreshManifests,
   onReconnect,
+  onNavigateTab,
 }) => {
   const [search, setSearch] = useState('');
   const [sectionFilter, setSectionFilter] = useState<'all' | 'pinned' | 'menu' | 'tools'>('all');
-  const [scaleIdx, setScaleIdx] = useState(0);
-  const [reloadNonce, setReloadNonce] = useState(0);
-  const [switcherOpen, setSwitcherOpen] = useState(false);
+  const [renderMode, setRenderMode] = useState<PluginRenderMode>('native');
+  const [snapshot, setSnapshot] = useState<SemanticPluginSnapshot | null>(null);
+  const [drawerOpen, setDrawerOpen] = useState(false);
 
+  const headerRef = useRef<HTMLDivElement | null>(null);
+  const edgeTouchStartRef = useRef<{ x: number; y: number } | null>(null);
+
+  const nativeRuntime = isNativePluginRuntimeAvailable();
   const pinnedSet = useMemo(() => new Set(host.pinnedPluginIds), [host.pinnedPluginIds]);
 
   const filteredPlugins = useMemo(() => {
@@ -65,15 +90,149 @@ export const PluginsView: React.FC<PluginsViewProps> = ({
     });
   }, [plugins, sectionFilter, pinnedSet, search]);
 
-  // FULL-BLEED UNIVERSAL PLUGIN VIEWPORT
-  if (activePlugin) {
-    const scale = SCALE_OPTIONS[scaleIdx];
-    const inversePct = `${(100 / scale).toFixed(2)}%`;
+  const measureHeaderBottom = useCallback(() => {
+    const rect = headerRef.current?.getBoundingClientRect();
+    return rect && rect.bottom > 40 ? Math.ceil(rect.bottom) : 56;
+  }, []);
 
+  // Boot or teardown the dedicated top-level Android plugin WebView
+  useEffect(() => {
+    if (!activePlugin) {
+      setSnapshot(null);
+      setDrawerOpen(false);
+      setRenderMode('native');
+      if (nativeRuntime) closeNativePlugin();
+      return;
+    }
+
+    setSnapshot(null);
+    setRenderMode('native');
+
+    if (!nativeRuntime) return;
+
+    const unsubSnap = subscribePluginSnapshots((next) => {
+      setSnapshot(next);
+    });
+    const unsubDrawer = subscribeNativeDrawerOpen(() => {
+      setDrawerOpen(true);
+    });
+
+    const timer = window.setTimeout(() => {
+      openNativePlugin(activePlugin.url, measureHeaderBottom());
+    }, 16);
+
+    return () => {
+      window.clearTimeout(timer);
+      unsubSnap();
+      unsubDrawer();
+      closeNativePlugin();
+    };
+  }, [activePlugin, nativeRuntime, measureHeaderBottom]);
+
+  // Keep Android WebView overlay Z-order synced when drawer opens/closes in WebView fallback mode
+  useEffect(() => {
+    if (!nativeRuntime || !activePlugin) return;
+    setNativePluginOverlayVisible(drawerOpen);
+  }, [drawerOpen, nativeRuntime, activePlugin]);
+
+  const handleChangeRenderMode = useCallback(
+    (next: PluginRenderMode) => {
+      setRenderMode(next);
+      if (nativeRuntime && activePlugin) {
+        setNativePluginRenderMode(next, measureHeaderBottom());
+      }
+    },
+    [nativeRuntime, activePlugin, measureHeaderBottom]
+  );
+
+  const handleAction = useCallback((action: SemanticPluginAction) => {
+    execNativePluginAction(action);
+  }, []);
+
+  const handleReload = useCallback(() => {
+    if (nativeRuntime) {
+      setSnapshot(null);
+      reloadNativePlugin();
+    }
+  }, [nativeRuntime]);
+
+  // Handle Android system Back gesture gracefully while inside a plugin
+  useEffect(() => {
+    if (!nativeRuntime || !activePlugin) return;
+    return subscribeNativeBackPress(() => {
+      if (drawerOpen) {
+        setDrawerOpen(false);
+        return;
+      }
+      if (snapshot?.modal) {
+        if (snapshot.modal.closeId) {
+          execNativePluginAction({ type: 'click', id: snapshot.modal.closeId });
+          return;
+        }
+        const cancelBtn = snapshot.modal.actions.find((a) =>
+          /cancel|close|dismiss/i.test(a.label)
+        );
+        if (cancelBtn) {
+          execNativePluginAction({ type: 'click', id: cancelBtn.id });
+          return;
+        }
+      }
+      if (renderMode === 'webview') {
+        handleChangeRenderMode('native');
+        return;
+      }
+      onSelectPlugin(null);
+    });
+  }, [
+    nativeRuntime,
+    activePlugin,
+    drawerOpen,
+    snapshot,
+    renderMode,
+    handleChangeRenderMode,
+    onSelectPlugin,
+  ]);
+
+  const handleTouchStart = (e: React.TouchEvent) => {
+    if (e.touches.length !== 1) return;
+    const t = e.touches[0];
+    if (t.clientX <= 28) {
+      edgeTouchStartRef.current = { x: t.clientX, y: t.clientY };
+    } else {
+      edgeTouchStartRef.current = null;
+    }
+  };
+
+  const handleTouchMove = (e: React.TouchEvent) => {
+    const start = edgeTouchStartRef.current;
+    if (!start || e.touches.length !== 1) return;
+    const t = e.touches[0];
+    const dx = t.clientX - start.x;
+    const dy = Math.abs(t.clientY - start.y);
+    if (dx > 52 && dx > dy * 1.4) {
+      edgeTouchStartRef.current = null;
+      setDrawerOpen(true);
+    }
+  };
+
+  const handleTouchEnd = () => {
+    edgeTouchStartRef.current = null;
+  };
+
+  // FULL-SCREEN UNIVERSAL PLUGIN WORKSPACE
+  if (activePlugin) {
     return (
-      <div className="flex flex-col h-[calc(100dvh-140px)] lg:h-[calc(100dvh-104px)] rounded-2xl bg-[#121821] border border-[#1E293B] overflow-hidden">
-        {/* Compact Native Plugin Control Bar */}
-        <div className="px-3 py-2 border-b border-[#1E293B] bg-[#0E131B] flex items-center justify-between gap-2 shrink-0">
+      <div
+        className="fixed inset-0 z-40 lg:left-64 bg-[#0B0F14] flex flex-col"
+        onTouchStart={handleTouchStart}
+        onTouchMove={handleTouchMove}
+        onTouchEnd={handleTouchEnd}
+      >
+        {/* Compact Native Plugin Top Bar (Live WebView mounts strictly below this bar) */}
+        <div
+          ref={headerRef}
+          className="h-[56px] px-3 border-b border-[#1E293B] bg-[#0E131B] flex items-center justify-between gap-2 shrink-0"
+        >
           <div className="flex items-center gap-2 min-w-0">
             <button
               type="button"
@@ -85,10 +244,27 @@ export const PluginsView: React.FC<PluginsViewProps> = ({
             </button>
             <div className="min-w-0">
               <div className="text-sm font-semibold text-[#E6EDF3] truncate">
-                {activePlugin.label}
+                {snapshot?.title || activePlugin.label}
               </div>
-              <div className="text-[11px] font-mono text-slate-400 truncate">
-                {activePlugin.packageName}/{activePlugin.path}
+              <div className="flex items-center gap-1.5 text-[11px] font-mono text-slate-400 truncate">
+                {snapshot?.statusText ? (
+                  <>
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                        snapshot.statusTone === 'success'
+                          ? 'bg-emerald-400'
+                          : snapshot.statusTone === 'error'
+                          ? 'bg-rose-400'
+                          : snapshot.statusTone === 'warning'
+                          ? 'bg-amber-400'
+                          : 'bg-slate-400'
+                      }`}
+                    />
+                    <span className="truncate">{snapshot.statusText}</span>
+                  </>
+                ) : (
+                  <span className="truncate">{activePlugin.packageName}</span>
+                )}
               </div>
             </div>
           </div>
@@ -96,17 +272,31 @@ export const PluginsView: React.FC<PluginsViewProps> = ({
           <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
-              onClick={() => setScaleIdx((i) => (i + 1) % SCALE_OPTIONS.length)}
-              title="Cycle mobile zoom scale"
-              className="min-h-[40px] px-2.5 rounded-xl bg-[#121821] border border-[#1E293B] text-xs font-mono text-slate-200 hover:bg-[#192230] inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+              onClick={() =>
+                handleChangeRenderMode(renderMode === 'native' ? 'webview' : 'native')
+              }
+              className={`min-h-[40px] px-2.5 rounded-xl border text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
+                renderMode === 'webview'
+                  ? 'bg-blue-600 border-blue-500 text-white'
+                  : 'bg-[#121821] border-[#1E293B] text-slate-200 hover:bg-[#192230]'
+              }`}
             >
-              <ZoomIn className="w-3.5 h-3.5 text-blue-400" />
-              <span>{Math.round(scale * 100)}%</span>
+              {renderMode === 'webview' ? (
+                <>
+                  <Smartphone className="w-3.5 h-3.5" />
+                  <span>Native</span>
+                </>
+              ) : (
+                <>
+                  <Globe className="w-3.5 h-3.5 text-blue-400" />
+                  <span>Web</span>
+                </>
+              )}
             </button>
 
             <button
               type="button"
-              onClick={() => setReloadNonce((n) => n + 1)}
+              onClick={handleReload}
               aria-label="Reload plugin"
               className="min-h-[40px] min-w-[40px] rounded-xl bg-[#121821] border border-[#1E293B] text-slate-300 hover:text-white hover:bg-[#192230] flex items-center justify-center cursor-pointer"
             >
@@ -115,66 +305,75 @@ export const PluginsView: React.FC<PluginsViewProps> = ({
 
             <button
               type="button"
-              onClick={() => setSwitcherOpen(true)}
-              className="min-h-[40px] px-3 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium whitespace-nowrap cursor-pointer"
+              onClick={() => setDrawerOpen(true)}
+              aria-label="Open plugin drawer"
+              className="min-h-[40px] min-w-[40px] rounded-xl bg-[#121821] border border-[#1E293B] text-slate-300 hover:text-white hover:bg-[#192230] flex items-center justify-center cursor-pointer"
             >
-              Switch
+              <Menu className="w-4 h-4" />
             </button>
           </div>
         </div>
 
-        {/* Scaled Direct Plugin Frame (bypasses Cockpit desktop sidebar) */}
-        <div className="flex-1 relative overflow-auto bg-[#0B0F14]">
-          <div
-            style={{
-              width: inversePct,
-              height: inversePct,
-              transform: `scale(${scale})`,
-              transformOrigin: 'top left',
-            }}
-          >
-            <iframe
-              key={`${activePlugin.id}-${reloadNonce}`}
-              src={activePlugin.url}
-              title={activePlugin.label}
-              className="w-full h-full border-0 bg-[#0B0F14]"
-              allow="clipboard-read; clipboard-write"
-            />
-          </div>
+        {/* Main Semantic Body (hidden underneath pluginWebView when renderMode === 'webview') */}
+        <div className="flex-1 overflow-y-auto px-4 pt-4">
+          {!nativeRuntime ? (
+            <div className="max-w-md mx-auto my-8 rounded-2xl bg-[#121821] border border-[#1E293B] p-6 text-center space-y-3">
+              <div className="w-11 h-11 mx-auto rounded-xl bg-[#0B0F14] border border-[#1E293B] flex items-center justify-center text-blue-400">
+                <Smartphone className="w-5 h-5" />
+              </div>
+              <h3 className="text-sm font-semibold text-[#E6EDF3]">
+                Native Android Plugin Engine Required
+              </h3>
+              <p className="text-xs text-slate-400 leading-relaxed">
+                Helm runs Cockpit plugins inside a dedicated top-level Android WebView and
+                re-renders their controls into native dark mobile cards. Open this server in the
+                Android ARM64 APK to use {activePlugin.label}.
+              </p>
+            </div>
+          ) : renderMode === 'native' ? (
+            <div className="max-w-3xl mx-auto">
+              <SemanticPluginRenderer
+                snapshot={snapshot}
+                pluginLabel={activePlugin.label}
+                onAction={handleAction}
+                onSwitchToWebView={() => handleChangeRenderMode('webview')}
+              />
+            </div>
+          ) : (
+            <div className="h-full flex items-center justify-center text-xs text-slate-500">
+              Live WebView active
+            </div>
+          )}
         </div>
 
-        <BottomSheet
-          open={switcherOpen}
-          onClose={() => setSwitcherOpen(false)}
-          title="Switch Plugin"
-          subtitle={`${plugins.length} plugins on ${host.label}`}
-        >
-          <div className="divide-y divide-[#1E293B]">
-            {plugins.map((p) => (
-              <button
-                key={p.id}
-                type="button"
-                onClick={() => {
-                  onSelectPlugin(p);
-                  setSwitcherOpen(false);
-                }}
-                className={`w-full min-h-[54px] px-2 py-2.5 flex items-center justify-between gap-3 text-left rounded-xl transition-colors cursor-pointer ${
-                  p.id === activePlugin.id
-                    ? 'bg-blue-600/15 text-blue-300'
-                    : 'hover:bg-[#192230] text-[#E6EDF3]'
-                }`}
-              >
-                <div className="min-w-0">
-                  <div className="text-sm font-medium truncate">{p.label}</div>
-                  <div className="text-xs font-mono text-slate-400 truncate">
-                    {p.packageName} · {p.section}
-                  </div>
-                </div>
-                <ChevronRight className="w-4 h-4 text-slate-500 shrink-0" />
-              </button>
-            ))}
-          </div>
-        </BottomSheet>
+        {/* Floating Quick-Switch Button (Native Mode — matched by native Android FAB in WebView mode) */}
+        {renderMode === 'native' && !drawerOpen && (
+          <button
+            type="button"
+            onClick={() => setDrawerOpen(true)}
+            aria-label="Quick switch plugin"
+            className="fixed bottom-5 right-4 z-40 min-h-[46px] px-4 rounded-full bg-[#121821]/95 border border-blue-500/70 text-[#E6EDF3] text-xs font-medium shadow-xl backdrop-blur-md inline-flex items-center gap-2 hover:bg-[#192230] cursor-pointer"
+          >
+            <Layers className="w-4 h-4 text-blue-400" />
+            <span>Plugins</span>
+          </button>
+        )}
+
+        {/* Edge-Swipe Quick-Switch Drawer */}
+        <PluginQuickDrawer
+          open={drawerOpen}
+          host={host}
+          plugins={plugins}
+          activePlugin={activePlugin}
+          renderMode={renderMode}
+          onClose={() => setDrawerOpen(false)}
+          onSelectPlugin={(p) => onSelectPlugin(p)}
+          onTogglePin={onTogglePin}
+          onChangeRenderMode={handleChangeRenderMode}
+          onReloadPlugin={handleReload}
+          onExitPlugin={() => onSelectPlugin(null)}
+          onNavigateTab={onNavigateTab}
+        />
       </div>
     );
   }
@@ -293,7 +492,7 @@ export const PluginsView: React.FC<PluginsViewProps> = ({
                       {plugin.label}
                     </div>
                     <div className="mt-0.5 text-xs font-mono text-slate-400 truncate">
-                      {plugin.packageName} · {plugin.section} · {plugin.path}
+                      {plugin.packageName} · {plugin.section}
                     </div>
                   </div>
                 </button>

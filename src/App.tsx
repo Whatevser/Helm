@@ -429,7 +429,10 @@ export default function App() {
               <button
                 key={item.id}
                 type="button"
-                onClick={() => setActiveTab(item.id)}
+                onClick={() => {
+                  if (item.id !== 'plugins') setActivePlugin(null);
+                  setActiveTab(item.id);
+                }}
                 className={`w-full min-h-[44px] px-3.5 py-2.5 rounded-xl flex items-center gap-3 text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
                   active
                     ? 'bg-blue-600 text-white'
@@ -526,6 +529,7 @@ export default function App() {
               onTogglePin={handleTogglePin}
               onRefreshManifests={handleRefreshManifests}
               onReconnect={() => setConnectNonce((n) => n + 1)}
+              onNavigateTab={setActiveTab}
             />
           )}
 
@@ -575,32 +579,37 @@ export default function App() {
         </main>
       </div>
 
-      {/* Mobile Bottom Tab Bar */}
-      <nav
-        aria-label="Mobile navigation"
-        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-[#0E131B]/95 backdrop-blur-md border-t border-[#1E293B] pb-safe"
-      >
-        <div className="grid grid-cols-5 h-16">
-          {NAV_ITEMS.map((item) => {
-            const active = activeTab === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setActiveTab(item.id)}
-                className={`min-h-[48px] flex flex-col items-center justify-center gap-1 transition-colors cursor-pointer ${
-                  active ? 'text-blue-400' : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                {item.icon}
-                <span className="text-[11px] font-medium tracking-tight leading-none whitespace-nowrap">
-                  {item.mobileLabel}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-      </nav>
+      {/* Mobile Bottom Tab Bar (hidden during full-screen plugin mode) */}
+      {!(activeTab === 'plugins' && activePlugin) && (
+        <nav
+          aria-label="Mobile navigation"
+          className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-[#0E131B]/95 backdrop-blur-md border-t border-[#1E293B] pb-safe"
+        >
+          <div className="grid grid-cols-5 h-16">
+            {NAV_ITEMS.map((item) => {
+              const active = activeTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => {
+                    if (item.id !== 'plugins') setActivePlugin(null);
+                    setActiveTab(item.id);
+                  }}
+                  className={`min-h-[48px] flex flex-col items-center justify-center gap-1 transition-colors cursor-pointer ${
+                    active ? 'text-blue-400' : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {item.icon}
+                  <span className="text-[11px] font-medium tracking-tight leading-none whitespace-nowrap">
+                    {item.mobileLabel}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </nav>
+      )}
 
       {/* Modals / Sheets */}
       <HostSwitcherSheet

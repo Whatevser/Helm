@@ -66,9 +66,11 @@ jobs:
           </network-security-config>
           EOF
 
-          mkdir -p android/app/src/main/java/dev/helm/cockpit
+          mkdir -p android/app/src/main/java/dev/helm/cockpit android/app/src/main/assets
           cp android-native/CockpitLoopbackProxy.java android/app/src/main/java/dev/helm/cockpit/CockpitLoopbackProxy.java
           cp android-native/MainActivity.java android/app/src/main/java/dev/helm/cockpit/MainActivity.java
+          cp android-native/helm-semantic-bridge.js android/app/src/main/assets/helm-semantic-bridge.js
+          cp android-native/helm-mobile-fallback.css android/app/src/main/assets/helm-mobile-fallback.css
 
           node -e '
             const fs = require("fs");

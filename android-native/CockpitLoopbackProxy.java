@@ -1,10 +1,12 @@
 package dev.helm.cockpit;
 
 import java.io.BufferedInputStream;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.zip.GZIPInputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
@@ -43,6 +45,8 @@ public class CockpitLoopbackProxy {
     private static final int HTTP_READ_TIMEOUT_MS = 20000;
 
     private final String bridgeToken;
+    private final String semanticBridgeJs;
+    private final String mobileFallbackCss;
     private final ExecutorService executor = Executors.newCachedThreadPool();
     private final ConcurrentHashMap<String, String> cookieJar = new ConcurrentHashMap<>();
 
@@ -89,6 +93,12 @@ public class CockpitLoopbackProxy {
     }
 
     public CockpitLoopbackProxy() {
+        this("", "");
+    }
+
+    public CockpitLoopbackProxy(String semanticBridgeJs, String mobileFallbackCss) {
+        this.semanticBridgeJs = semanticBridgeJs != null ? semanticBridgeJs : "";
+        this.mobileFallbackCss = mobileFallbackCss != null ? mobileFallbackCss : "";
         byte[] bytes = new byte[32];
         new SecureRandom().nextBytes(bytes);
         StringBuilder sb = new StringBuilder(bytes.length * 2);
@@ -336,6 +346,18 @@ public class CockpitLoopbackProxy {
                 return;
             }
 
+            // Serve local Helm injected assets directly from memory
+            if ("GET".equals(method) && "/__helm/semantic-bridge.js".equals(cleanTarget)) {
+                writeAssetResponse(clientOut, "application/javascript; charset=utf-8", semanticBridgeJs, corsOrigin);
+                client.close();
+                return;
+            }
+            if ("GET".equals(method) && "/__helm/mobile-fallback.css".equals(cleanTarget)) {
+                writeAssetResponse(clientOut, "text/css; charset=utf-8", mobileFallbackCss, corsOrigin);
+                client.close();
+                return;
+            }
+
             TargetConfig cfg = this.target;
             if (cfg == null) {
                 writeSimpleResponse(clientOut, 503, "Service Unavailable", "No Cockpit host configured", corsOrigin);
@@ -541,6 +563,11 @@ public class CockpitLoopbackProxy {
         outReq.append("Origin: ").append(cfg.originHeader).append("\r\n");
         outReq.append("Connection: close\r\n");
 
+        boolean wantsHtml = "GET".equals(method)
+                && ((headerMap.get("accept") != null && headerMap.get("accept").contains("text/html"))
+                    || upstreamPath.endsWith(".html")
+                    || upstreamPath.endsWith("/"));
+
         boolean hasAuth = false;
         boolean hasCockpitTarget = false;
         for (String[] h : rawHeaders) {
@@ -554,12 +581,16 @@ public class CockpitLoopbackProxy {
                     || lower.equals("cookie")
                     || lower.equals("content-length")
                     || lower.equals("transfer-encoding")
-                    || lower.equals("x-helm-bridge-token")) {
+                    || lower.equals("x-helm-bridge-token")
+                    || (wantsHtml && lower.equals("accept-encoding"))) {
                 continue;
             }
             if (lower.equals("authorization")) hasAuth = true;
             if (lower.equals("x-cockpit-target")) hasCockpitTarget = true;
             outReq.append(h[0]).append(": ").append(h[1]).append("\r\n");
+        }
+        if (wantsHtml) {
+            outReq.append("Accept-Encoding: identity\r\n");
         }
 
         if (headerMap.containsKey("referer")) {
@@ -601,6 +632,8 @@ public class CockpitLoopbackProxy {
         List<String[]> respHeaders = new ArrayList<>();
         long contentLength = -1;
         boolean isChunked = false;
+        String contentType = "";
+        String contentEncoding = "";
         String line;
         while ((line = readLine(upIn)) != null && !line.isEmpty()) {
             int colon = line.indexOf(':');
@@ -631,12 +664,55 @@ public class CockpitLoopbackProxy {
                     }
                 } else if (lower.equals("transfer-encoding") && val.toLowerCase(Locale.US).contains("chunked")) {
                     isChunked = true;
+                } else if (lower.equals("content-type")) {
+                    contentType = val.toLowerCase(Locale.US);
+                } else if (lower.equals("content-encoding")) {
+                    contentEncoding = val.toLowerCase(Locale.US);
                 } else if (lower.equals("location") && val.startsWith(cfg.originHeader)) {
                     String suffix = val.substring(cfg.originHeader.length());
                     val = suffix.isEmpty() ? "/" : suffix;
                 }
                 respHeaders.add(new String[]{name, val});
             }
+        }
+
+        boolean shouldInjectHtml = "GET".equals(method)
+                && statusCode == 200
+                && contentType.contains("text/html")
+                && !semanticBridgeJs.isEmpty();
+
+        if (shouldInjectHtml) {
+            byte[] rawBytes = readAllResponseBody(upIn, contentLength, isChunked);
+            if (contentEncoding.contains("gzip")) {
+                rawBytes = gunzipBytes(rawBytes);
+            }
+            String html = new String(rawBytes, StandardCharsets.UTF_8);
+            String injectedHtml = injectHelmBridgeIntoHtml(html);
+            byte[] finalBytes = injectedHtml.getBytes(StandardCharsets.UTF_8);
+
+            StringBuilder outResp = new StringBuilder();
+            outResp.append(statusLine).append("\r\n");
+            for (String[] h : respHeaders) {
+                String lower = h[0].toLowerCase(Locale.US);
+                if (lower.equals("content-length")
+                        || lower.equals("content-encoding")
+                        || lower.equals("transfer-encoding")) {
+                    continue;
+                }
+                outResp.append(h[0]).append(": ").append(h[1]).append("\r\n");
+            }
+            outResp.append("Content-Length: ").append(finalBytes.length).append("\r\n");
+            outResp.append("Access-Control-Allow-Origin: ").append(corsOrigin).append("\r\n");
+            outResp.append("Access-Control-Allow-Credentials: true\r\n");
+            outResp.append("Access-Control-Expose-Headers: WWW-Authenticate, X-Cockpit-Version, Content-Type\r\n");
+            if (shouldSetBridgeCookie) {
+                outResp.append("Set-Cookie: helm_bridge_tok=").append(bridgeToken).append("; Path=/; HttpOnly\r\n");
+            }
+            outResp.append("Connection: close\r\n\r\n");
+            clientOut.write(outResp.toString().getBytes(StandardCharsets.ISO_8859_1));
+            clientOut.write(finalBytes);
+            clientOut.flush();
+            return;
         }
 
         StringBuilder outResp = new StringBuilder();
@@ -683,6 +759,102 @@ public class CockpitLoopbackProxy {
             clientOut.write(buf, 0, read);
         }
         clientOut.flush();
+    }
+
+    private byte[] readAllResponseBody(BufferedInputStream upIn, long contentLength, boolean isChunked) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buf = new byte[16384];
+        if (isChunked) {
+            while (true) {
+                String sizeLine = readLine(upIn);
+                if (sizeLine == null) break;
+                int semi = sizeLine.indexOf(';');
+                String hex = (semi >= 0 ? sizeLine.substring(0, semi) : sizeLine).trim();
+                if (hex.isEmpty()) continue;
+                int chunkSize;
+                try {
+                    chunkSize = Integer.parseInt(hex, 16);
+                } catch (NumberFormatException e) {
+                    break;
+                }
+                if (chunkSize == 0) {
+                    String trailer;
+                    while ((trailer = readLine(upIn)) != null && !trailer.isEmpty()) {
+                        // consume trailers
+                    }
+                    break;
+                }
+                int remaining = chunkSize;
+                while (remaining > 0) {
+                    int n = upIn.read(buf, 0, Math.min(buf.length, remaining));
+                    if (n == -1) return out.toByteArray();
+                    out.write(buf, 0, n);
+                    remaining -= n;
+                }
+                readLine(upIn);
+            }
+            return out.toByteArray();
+        }
+        if (contentLength >= 0) {
+            long remaining = contentLength;
+            while (remaining > 0) {
+                int n = upIn.read(buf, 0, (int) Math.min(buf.length, remaining));
+                if (n == -1) break;
+                out.write(buf, 0, n);
+                remaining -= n;
+            }
+            return out.toByteArray();
+        }
+        int n;
+        while ((n = upIn.read(buf)) != -1) {
+            out.write(buf, 0, n);
+        }
+        return out.toByteArray();
+    }
+
+    private byte[] gunzipBytes(byte[] compressed) throws IOException {
+        try (GZIPInputStream gis = new GZIPInputStream(new ByteArrayInputStream(compressed));
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = gis.read(buf)) != -1) {
+                out.write(buf, 0, n);
+            }
+            return out.toByteArray();
+        }
+    }
+
+    private String injectHelmBridgeIntoHtml(String html) {
+        String snippet = "<script>try{localStorage.setItem('shell:style','dark');"
+                + "document.documentElement.classList.add('pf-v5-theme-dark','pf-v6-theme-dark');"
+                + "document.documentElement.setAttribute('data-bs-theme','dark');"
+                + "document.documentElement.setAttribute('data-theme','dark');}catch(e){}</script>"
+                + "<link rel=\"stylesheet\" href=\"/__helm/mobile-fallback.css\">"
+                + "<script src=\"/__helm/semantic-bridge.js\"></script>";
+        String lower = html.toLowerCase(Locale.US);
+        int headIdx = lower.indexOf("<head");
+        if (headIdx >= 0) {
+            int headClose = html.indexOf('>', headIdx);
+            if (headClose >= 0) {
+                return html.substring(0, headClose + 1) + snippet + html.substring(headClose + 1);
+            }
+        }
+        return snippet + html;
+    }
+
+    private void writeAssetResponse(OutputStream out, String contentType, String body, String corsOrigin) throws IOException {
+        byte[] payload = (body != null ? body : "").getBytes(StandardCharsets.UTF_8);
+        StringBuilder resp = new StringBuilder();
+        resp.append("HTTP/1.1 200 OK\r\n");
+        resp.append("Content-Type: ").append(contentType).append("\r\n");
+        resp.append("Content-Length: ").append(payload.length).append("\r\n");
+        resp.append("Cache-Control: no-store\r\n");
+        resp.append("Access-Control-Allow-Origin: ").append(corsOrigin).append("\r\n");
+        resp.append("Access-Control-Allow-Credentials: true\r\n");
+        resp.append("Connection: close\r\n\r\n");
+        out.write(resp.toString().getBytes(StandardCharsets.ISO_8859_1));
+        out.write(payload);
+        out.flush();
     }
 
     private void streamChunkedBody(BufferedInputStream upIn, OutputStream clientOut) throws IOException {
