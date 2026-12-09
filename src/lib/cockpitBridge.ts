@@ -407,7 +407,7 @@ echo "ARM64 APK ready at android/app/build/outputs/apk/release/app-arm64-v8a-rel
   const githubWorkflowYaml = `name: Build Android ARM64 APK
 on:
   push:
-    branches: [main]
+    branches: [main, master]
   workflow_dispatch:
 permissions:
   contents: read
@@ -415,17 +415,17 @@ jobs:
   build-arm64-apk:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with: { node-version: '22' }
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with: { distribution: 'temurin', java-version: '21' }
-      - run: npm install && npm run build
+      - run: npm install --legacy-peer-deps && npm run build
       - run: |
-          npm install --no-save @capacitor/core @capacitor/cli @capacitor/android
+          npm install --legacy-peer-deps @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7
           npx cap add android && npx cap sync android
-      - run: cd android && chmod +x gradlew && ./gradlew assembleDebug
-      - uses: actions/upload-artifact@v4
+      - run: cd android && chmod +x gradlew && ./gradlew assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v6
         with:
           name: helm-cockpit-arm64-apk
           path: android/app/build/outputs/apk/debug/app-debug.apk`;
