@@ -314,8 +314,9 @@ public class CockpitLoopbackProxy {
                 return;
             }
 
-            // Strip optional _helm_tok query parameter while verifying local authorization
+            // Strip optional _helm_tok and _helm_raw query parameters while verifying local authorization
             String queryToken = null;
+            boolean skipSemanticBridge = false;
             String cleanTarget = rawTarget;
             int qIdx = rawTarget.indexOf('?');
             if (qIdx >= 0) {
@@ -326,6 +327,8 @@ public class CockpitLoopbackProxy {
                 for (String p : params) {
                     if (p.startsWith("_helm_tok=")) {
                         queryToken = p.substring("_helm_tok=".length());
+                    } else if (p.equals("_helm_raw=1") || p.equals("_helm_raw=true")) {
+                        skipSemanticBridge = true;
                     } else if (!p.isEmpty()) {
                         if (rebuilt.length() > 0) rebuilt.append('&');
                         rebuilt.append(p);
@@ -418,7 +421,8 @@ public class CockpitLoopbackProxy {
                             headerMap,
                             reqBody,
                             corsOrigin,
-                            shouldSetBridgeCookie
+                            shouldSetBridgeCookie,
+                            skipSemanticBridge
                     );
                 }
             } finally {
@@ -555,7 +559,8 @@ public class CockpitLoopbackProxy {
             Map<String, String> headerMap,
             byte[] reqBody,
             String corsOrigin,
-            boolean shouldSetBridgeCookie
+            boolean shouldSetBridgeCookie,
+            boolean skipSemanticBridge
     ) throws IOException {
         StringBuilder outReq = new StringBuilder();
         outReq.append(method).append(' ').append(upstreamPath).append(" HTTP/1.1\r\n");
@@ -678,8 +683,7 @@ public class CockpitLoopbackProxy {
 
         boolean shouldInjectHtml = "GET".equals(method)
                 && statusCode == 200
-                && contentType.contains("text/html")
-                && !semanticBridgeJs.isEmpty();
+                && contentType.contains("text/html");
 
         if (shouldInjectHtml) {
             byte[] rawBytes = readAllResponseBody(upIn, contentLength, isChunked);
@@ -687,7 +691,7 @@ public class CockpitLoopbackProxy {
                 rawBytes = gunzipBytes(rawBytes);
             }
             String html = new String(rawBytes, StandardCharsets.UTF_8);
-            String injectedHtml = injectHelmBridgeIntoHtml(html);
+            String injectedHtml = injectHelmBridgeIntoHtml(html, !skipSemanticBridge && !semanticBridgeJs.isEmpty());
             byte[] finalBytes = injectedHtml.getBytes(StandardCharsets.UTF_8);
 
             StringBuilder outResp = new StringBuilder();
@@ -824,13 +828,13 @@ public class CockpitLoopbackProxy {
         }
     }
 
-    private String injectHelmBridgeIntoHtml(String html) {
+    private String injectHelmBridgeIntoHtml(String html, boolean includeSemanticBridge) {
         String snippet = "<script>try{localStorage.setItem('shell:style','dark');"
                 + "document.documentElement.classList.add('pf-v5-theme-dark','pf-v6-theme-dark');"
                 + "document.documentElement.setAttribute('data-bs-theme','dark');"
                 + "document.documentElement.setAttribute('data-theme','dark');}catch(e){}</script>"
                 + "<link rel=\"stylesheet\" href=\"/__helm/mobile-fallback.css\">"
-                + "<script src=\"/__helm/semantic-bridge.js\"></script>";
+                + (includeSemanticBridge ? "<script src=\"/__helm/semantic-bridge.js\"></script>" : "");
         String lower = html.toLowerCase(Locale.US);
         int headIdx = lower.indexOf("<head");
         if (headIdx >= 0) {

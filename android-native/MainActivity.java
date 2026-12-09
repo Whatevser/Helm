@@ -18,6 +18,11 @@ import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
 import android.widget.TextView;
 import androidx.activity.OnBackPressedCallback;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
 import com.getcapacitor.BridgeActivity;
 import com.getcapacitor.BridgeWebViewClient;
 import java.io.ByteArrayOutputStream;
@@ -130,10 +135,15 @@ public class MainActivity extends BridgeActivity {
 
         @JavascriptInterface
         public void openPlugin(String url, int topCssPx) {
+            openPluginWithMode(url, topCssPx, "native");
+        }
+
+        @JavascriptInterface
+        public void openPluginWithMode(String url, int topCssPx, String initialMode) {
             if (url == null || !url.startsWith("http://127.0.0.1:")) return;
             pluginTopCssPx = topCssPx > 0 ? topCssPx : 56;
             pluginActive = true;
-            webViewModeActive = false;
+            webViewModeActive = "webview".equalsIgnoreCase(initialMode);
             overlayOpen = false;
 
             runOnUiThread(() -> {
@@ -265,9 +275,35 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
+    private void applySystemBarInsets(FrameLayout contentRoot) {
+        int darkBg = Color.parseColor("#0B0F14");
+        contentRoot.setBackgroundColor(darkBg);
+        getWindow().setStatusBarColor(darkBg);
+        getWindow().setNavigationBarColor(darkBg);
+
+        WindowInsetsControllerCompat insetsCtrl =
+                WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
+        if (insetsCtrl != null) {
+            insetsCtrl.setAppearanceLightStatusBars(false);
+            insetsCtrl.setAppearanceLightNavigationBars(false);
+        }
+
+        ViewCompat.setOnApplyWindowInsetsListener(contentRoot, (v, windowInsets) -> {
+            Insets bars = windowInsets.getInsets(
+                    WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout()
+            );
+            Insets ime = windowInsets.getInsets(WindowInsetsCompat.Type.ime());
+            int bottom = Math.max(bars.bottom, ime.bottom);
+            v.setPadding(bars.left, bars.top, bars.right, bottom);
+            return WindowInsetsCompat.CONSUMED;
+        });
+        ViewCompat.requestApplyInsets(contentRoot);
+    }
+
     private void initPluginWebView(WebView mainWebView) {
         FrameLayout contentRoot = findViewById(android.R.id.content);
         if (contentRoot == null || contentRoot.getChildCount() == 0) return;
+        applySystemBarInsets(contentRoot);
         capacitorRoot = contentRoot.getChildAt(0);
 
         pluginWebView = new WebView(this);

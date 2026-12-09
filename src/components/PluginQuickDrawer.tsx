@@ -25,6 +25,7 @@ interface PluginQuickDrawerProps {
   onClose: () => void;
   onSelectPlugin: (plugin: DiscoveredPlugin) => void;
   onTogglePin: (pluginId: string) => void;
+  onToggleWebView: (pluginId: string) => void;
   onChangeRenderMode: (mode: PluginRenderMode) => void;
   onReloadPlugin: () => void;
   onExitPlugin: () => void;
@@ -40,6 +41,7 @@ export const PluginQuickDrawer: React.FC<PluginQuickDrawerProps> = ({
   onClose,
   onSelectPlugin,
   onTogglePin,
+  onToggleWebView,
   onChangeRenderMode,
   onReloadPlugin,
   onExitPlugin,
@@ -48,6 +50,10 @@ export const PluginQuickDrawer: React.FC<PluginQuickDrawerProps> = ({
   const [query, setQuery] = useState('');
 
   const pinnedSet = useMemo(() => new Set(host.pinnedPluginIds), [host.pinnedPluginIds]);
+  const webViewSet = useMemo(
+    () => new Set(host.webViewPluginIds ?? []),
+    [host.webViewPluginIds]
+  );
 
   const sortedFiltered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -176,6 +182,7 @@ export const PluginQuickDrawer: React.FC<PluginQuickDrawerProps> = ({
           {sortedFiltered.map((p) => {
             const isCurrent = activePlugin?.id === p.id;
             const isPinned = pinnedSet.has(p.id);
+            const isWebViewDirect = webViewSet.has(p.id);
             return (
               <div
                 key={p.id}
@@ -213,16 +220,36 @@ export const PluginQuickDrawer: React.FC<PluginQuickDrawerProps> = ({
                     </div>
                   </div>
                 </button>
-                <button
-                  type="button"
-                  onClick={() => onTogglePin(p.id)}
-                  aria-label={isPinned ? `Unpin ${p.label}` : `Pin ${p.label}`}
-                  className={`min-h-[38px] min-w-[38px] rounded-lg flex items-center justify-center cursor-pointer ${
-                    isPinned ? 'text-blue-400' : 'text-slate-500 hover:text-slate-300'
-                  }`}
-                >
-                  {isPinned ? <PinOff className="w-3.5 h-3.5" /> : <Pin className="w-3.5 h-3.5" />}
-                </button>
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => onTogglePin(p.id)}
+                    aria-label={isPinned ? `Unpin ${p.label}` : `Pin ${p.label}`}
+                    className={`min-h-[38px] min-w-[38px] rounded-lg flex items-center justify-center cursor-pointer ${
+                      isPinned ? 'text-blue-400' : 'text-slate-500 hover:text-slate-300'
+                    }`}
+                  >
+                    {isPinned ? <PinOff className="w-3.5 h-3.5" /> : <Pin className="w-3.5 h-3.5" />}
+                  </button>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={isWebViewDirect}
+                    onClick={() => onToggleWebView(p.id)}
+                    aria-label={
+                      isWebViewDirect
+                        ? `Disable direct WebView for ${p.label}`
+                        : `Open ${p.label} directly in WebView`
+                    }
+                    className={`min-h-[38px] min-w-[38px] rounded-lg flex items-center justify-center transition-all cursor-pointer ${
+                      isWebViewDirect
+                        ? 'bg-blue-500/15 border border-blue-500/40 text-blue-400'
+                        : 'border border-transparent text-slate-500 hover:text-slate-300'
+                    }`}
+                  >
+                    <Globe className="w-3.5 h-3.5" />
+                  </button>
+                </div>
               </div>
             );
           })}

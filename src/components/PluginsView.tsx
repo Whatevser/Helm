@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
-  ChevronRight,
   Globe,
   Layers,
   Menu,
@@ -12,6 +11,7 @@ import {
   Smartphone,
 } from 'lucide-react';
 import {
+  appendRawWebViewFlag,
   closeNativePlugin,
   execNativePluginAction,
   isNativePluginRuntimeAvailable,
@@ -45,6 +45,7 @@ interface PluginsViewProps {
   loadingManifests: boolean;
   onSelectPlugin: (plugin: DiscoveredPlugin | null) => void;
   onTogglePin: (pluginId: string) => void;
+  onToggleWebView: (pluginId: string) => void;
   onRefreshManifests: () => void;
   onReconnect: () => void;
   onNavigateTab: (tab: NavTabId) => void;
@@ -58,6 +59,7 @@ export const PluginsView: React.FC<PluginsViewProps> = ({
   loadingManifests,
   onSelectPlugin,
   onTogglePin,
+  onToggleWebView,
   onRefreshManifests,
   onReconnect,
   onNavigateTab,
@@ -65,18 +67,26 @@ export const PluginsView: React.FC<PluginsViewProps> = ({
   const [search, setSearch] = useState('');
   const [sectionFilter, setSectionFilter] = useState<'all' | 'pinned' | 'menu' | 'tools'>('all');
   const [renderMode, setRenderMode] = useState<PluginRenderMode>('native');
+  const [directWebViewActive, setDirectWebViewActive] = useState(false);
   const [snapshot, setSnapshot] = useState<SemanticPluginSnapshot | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
 
   const headerRef = useRef<HTMLDivElement | null>(null);
   const edgeTouchStartRef = useRef<{ x: number; y: number } | null>(null);
+  const loadedRawRef = useRef(false);
 
   const nativeRuntime = isNativePluginRuntimeAvailable();
   const pinnedSet = useMemo(() => new Set(host.pinnedPluginIds), [host.pinnedPluginIds]);
+  const webViewSet = useMemo(
+    () => new Set(host.webViewPluginIds ?? []),
+    [host.webViewPluginIds]
+  );
+  const webViewSetRef = useRef(webViewSet);
+  webViewSetRef.current = webViewSet;
 
   const filteredPlugins = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return plugins.filter((p) => {
+    const matched = plugins.filter((p) => {
       if (sectionFilter === 'pinned' && !pinnedSet.has(p.id)) return false;
       if (sectionFilter === 'menu' && p.section !== 'menu') return false;
       if (sectionFilter === 'tools' && p.section !== 'tools') return false;
@@ -88,6 +98,9 @@ export const PluginsView: React.FC<PluginsViewProps> = ({
         p.keywords.some((k) => k.toLowerCase().includes(q))
       );
     });
+    const pinned = matched.filter((p) => pinnedSet.has(p.id));
+    const unpinned = matched.filter((p) => !pinnedSet.has(p.id));
+    return [...pinned, ...unpinned];
   }, [plugins, sectionFilter, pinnedSet, search]);
 
   const measureHeaderBottom = useCallback(() => {
@@ -101,24 +114,36 @@ export const PluginsView: React.FC<PluginsViewProps> = ({
       setSnapshot(null);
       setDrawerOpen(false);
       setRenderMode('native');
+      setDirectWebViewActive(false);
+      loadedRawRef.current = false;
       if (nativeRuntime) closeNativePlugin();
       return;
     }
 
+    const startDirectWebView = webViewSetRef.current.has(activePlugin.id);
+    loadedRawRef.current = startDirectWebView;
+    setDirectWebViewActive(startDirectWebView);
     setSnapshot(null);
-    setRenderMode('native');
+    setRenderMode(startDirectWebView ? 'webview' : 'native');
 
     if (!nativeRuntime) return;
 
     const unsubSnap = subscribePluginSnapshots((next) => {
-      setSnapshot(next);
+      if (!loadedRawRef.current) {
+        setSnapshot(next);
+      }
     });
     const unsubDrawer = subscribeNativeDrawerOpen(() => {
       setDrawerOpen(true);
     });
 
+    const targetUrl = startDirectWebView
+      ? appendRawWebViewFlag(activePlugin.url)
+      : activePlugin.url;
+    const initialMode: PluginRenderMode = startDirectWebView ? 'webview' : 'native';
+
     const timer = window.setTimeout(() => {
-      openNativePlugin(activePlugin.url, measureHeaderBottom());
+      openNativePlugin(targetUrl, measureHeaderBottom(), initialMode);
     }, 16);
 
     return () => {
@@ -139,6 +164,14 @@ export const PluginsView: React.FC<PluginsViewProps> = ({
     (next: PluginRenderMode) => {
       setRenderMode(next);
       if (nativeRuntime && activePlugin) {
+        if (next === 'native' && loadedRawRef.current) {
+          // Plugin originally bypassed semantic-bridge.js; reload without _helm_raw=1 so bridge mounts
+          loadedRawRef.current = false;
+          setDirectWebViewActive(false);
+          setSnapshot(null);
+          openNativePlugin(activePlugin.url, measureHeaderBottom(), 'native');
+          return;
+        }
         setNativePluginRenderMode(next, measureHeaderBottom());
       }
     },
@@ -164,7 +197,7 @@ export const PluginsView: React.FC<PluginsViewProps> = ({
         setDrawerOpen(false);
         return;
       }
-      if (snapshot?.modal) {
+      if (!loadedRawRef.current && snapshot?.modal) {
         if (snapshot.modal.closeId) {
           execNativePluginAction({ type: 'click', id: snapshot.modal.closeId });
           return;
@@ -177,7 +210,7 @@ export const PluginsView: React.FC<PluginsViewProps> = ({
           return;
         }
       }
-      if (renderMode === 'webview') {
+      if (renderMode === 'webview' && !loadedRawRef.current) {
         handleChangeRenderMode('native');
         return;
       }
@@ -270,29 +303,31 @@ export const PluginsView: React.FC<PluginsViewProps> = ({
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
-            <button
-              type="button"
-              onClick={() =>
-                handleChangeRenderMode(renderMode === 'native' ? 'webview' : 'native')
-              }
-              className={`min-h-[40px] px-2.5 rounded-xl border text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
-                renderMode === 'webview'
-                  ? 'bg-blue-600 border-blue-500 text-white'
-                  : 'bg-[#121821] border-[#1E293B] text-slate-200 hover:bg-[#192230]'
-              }`}
-            >
-              {renderMode === 'webview' ? (
-                <>
-                  <Smartphone className="w-3.5 h-3.5" />
-                  <span>Native</span>
-                </>
-              ) : (
-                <>
-                  <Globe className="w-3.5 h-3.5 text-blue-400" />
-                  <span>Web</span>
-                </>
-              )}
-            </button>
+            {!directWebViewActive && (
+              <button
+                type="button"
+                onClick={() =>
+                  handleChangeRenderMode(renderMode === 'native' ? 'webview' : 'native')
+                }
+                className={`min-h-[40px] px-2.5 rounded-xl border text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
+                  renderMode === 'webview'
+                    ? 'bg-blue-600 border-blue-500 text-white'
+                    : 'bg-[#121821] border-[#1E293B] text-slate-200 hover:bg-[#192230]'
+                }`}
+              >
+                {renderMode === 'webview' ? (
+                  <>
+                    <Smartphone className="w-3.5 h-3.5" />
+                    <span>Native</span>
+                  </>
+                ) : (
+                  <>
+                    <Globe className="w-3.5 h-3.5 text-blue-400" />
+                    <span>Web</span>
+                  </>
+                )}
+              </button>
+            )}
 
             <button
               type="button"
@@ -369,6 +404,7 @@ export const PluginsView: React.FC<PluginsViewProps> = ({
           onClose={() => setDrawerOpen(false)}
           onSelectPlugin={(p) => onSelectPlugin(p)}
           onTogglePin={onTogglePin}
+          onToggleWebView={onToggleWebView}
           onChangeRenderMode={handleChangeRenderMode}
           onReloadPlugin={handleReload}
           onExitPlugin={() => onSelectPlugin(null)}
@@ -474,6 +510,7 @@ export const PluginsView: React.FC<PluginsViewProps> = ({
         ) : (
           filteredPlugins.map((plugin) => {
             const isPinned = pinnedSet.has(plugin.id);
+            const isWebViewDirect = webViewSet.has(plugin.id);
             return (
               <div
                 key={plugin.id}
@@ -497,7 +534,7 @@ export const PluginsView: React.FC<PluginsViewProps> = ({
                   </div>
                 </button>
 
-                <div className="flex items-center gap-1 shrink-0">
+                <div className="flex items-center gap-1.5 shrink-0">
                   <button
                     type="button"
                     onClick={() => onTogglePin(plugin.id)}
@@ -512,11 +549,21 @@ export const PluginsView: React.FC<PluginsViewProps> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={() => onSelectPlugin(plugin)}
-                    aria-label={`Open ${plugin.label}`}
-                    className="min-h-[44px] min-w-[36px] flex items-center justify-center text-slate-400 hover:text-white cursor-pointer"
+                    role="switch"
+                    aria-checked={isWebViewDirect}
+                    onClick={() => onToggleWebView(plugin.id)}
+                    aria-label={
+                      isWebViewDirect
+                        ? `Disable direct WebView for ${plugin.label}`
+                        : `Open ${plugin.label} directly in WebView`
+                    }
+                    className={`min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center transition-all cursor-pointer ${
+                      isWebViewDirect
+                        ? 'bg-blue-500/15 border border-blue-500/45 text-blue-400 shadow-[0_0_12px_rgba(59,130,246,0.22)]'
+                        : 'border border-transparent text-slate-500 hover:text-slate-200 hover:bg-slate-800'
+                    }`}
                   >
-                    <ChevronRight className="w-5 h-5" />
+                    <Globe className="w-4 h-4" />
                   </button>
                 </div>
               </div>

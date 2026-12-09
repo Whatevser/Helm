@@ -1,12 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  CheckCircle2,
   ChevronDown,
   FileText,
   Layers,
+  RefreshCw,
   Search,
   Server,
   Terminal,
+  WifiOff,
 } from 'lucide-react';
 import { HostConnectionForm, HostEditorSheet } from './components/HostEditorSheet';
 import { HostSwitcherSheet } from './components/HostSwitcherSheet';
@@ -44,6 +47,13 @@ const NAV_ITEMS: { id: NavTabId; label: string; mobileLabel: string; icon: React
   { id: 'hosts', label: 'Servers', mobileLabel: 'Servers', icon: <Server className="w-5 h-5" /> },
 ];
 
+type WsNoticeState =
+  | { kind: 'reconnecting'; attempt: number; reason?: string }
+  | { kind: 'reconnected'; hostLabel: string }
+  | null;
+
+const RECONNECT_DELAYS_MS = [2000, 4000, 8000, 12000, 15000];
+
 export default function App() {
   const [vaultReady, setVaultReady] = useState(false);
   const [hosts, setHosts] = useState<HostConnection[]>([]);
@@ -69,14 +79,27 @@ export default function App() {
   const [editorOpen, setEditorOpen] = useState(false);
   const [editingHost, setEditingHost] = useState<HostConnection | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const [wsNotice, setWsNotice] = useState<WsNoticeState>(null);
   const [connectNonce, setConnectNonce] = useState(0);
 
   const sessionRef = useRef<CockpitSocketSession | null>(null);
+  const retryTimerRef = useRef<number | null>(null);
+  const noticeTimerRef = useRef<number | null>(null);
+  const connectingRef = useRef(false);
+  const hadConnectedRef = useRef(false);
+  const authFailedRef = useRef(false);
+  const reconnectAttemptRef = useRef(0);
+  const pluginsCountRef = useRef(0);
+  const triggerReconnectRef = useRef<(() => void) | null>(null);
 
   const activeHost = useMemo(
     () => hosts.find((h) => h.id === activeHostId) ?? hosts[0] ?? null,
     [hosts, activeHostId]
   );
+
+  const activeHostRef = useRef<HostConnection | null>(activeHost);
+  activeHostRef.current = activeHost;
+  pluginsCountRef.current = plugins.length;
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -154,11 +177,28 @@ export default function App() {
     }
   }, [journalPriority]);
 
-  // Connect live Cockpit session whenever activeHost or connectNonce changes
+  // Connect live Cockpit session whenever activeHost or connectNonce changes,
+  // with automatic keepalive-backed reconnect and in-app status notifications
   useEffect(() => {
+    if (retryTimerRef.current !== null) {
+      window.clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
+    if (noticeTimerRef.current !== null) {
+      window.clearTimeout(noticeTimerRef.current);
+      noticeTimerRef.current = null;
+    }
+
     sessionRef.current?.close();
     sessionRef.current = null;
     clearNativeBridgeSession();
+    connectingRef.current = false;
+    hadConnectedRef.current = false;
+    authFailedRef.current = false;
+    reconnectAttemptRef.current = 0;
+    triggerReconnectRef.current = null;
+
+    setWsNotice(null);
     setMetrics(null);
     setCpuHistory([]);
     setMemHistory([]);
@@ -166,19 +206,67 @@ export default function App() {
     setActivePlugin(null);
     setJournalEntries([]);
 
-    if (!activeHost) {
+    const initialHost = activeHostRef.current;
+    if (!initialHost) {
       setDiagnostic({ phase: 'idle' });
       return;
     }
 
     let cancelled = false;
 
-    const connectHost = async () => {
-      setDiagnostic({ phase: 'authenticating' });
-      const auth = await authenticateCockpitHost(activeHost);
-      if (cancelled) return;
+    const clearRetryTimer = () => {
+      if (retryTimerRef.current !== null) {
+        window.clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+    };
+
+    const scheduleAutoReconnect = (reason?: string) => {
+      if (cancelled || authFailedRef.current) return;
+      clearRetryTimer();
+      const nextAttempt = reconnectAttemptRef.current + 1;
+      reconnectAttemptRef.current = nextAttempt;
+      const delayMs =
+        RECONNECT_DELAYS_MS[Math.min(nextAttempt - 1, RECONNECT_DELAYS_MS.length - 1)];
+
+      if (noticeTimerRef.current !== null) {
+        window.clearTimeout(noticeTimerRef.current);
+        noticeTimerRef.current = null;
+      }
+      setWsNotice({ kind: 'reconnecting', attempt: nextAttempt, reason });
+
+      retryTimerRef.current = window.setTimeout(() => {
+        retryTimerRef.current = null;
+        if (!cancelled) {
+          void connectHost(true);
+        }
+      }, delayMs);
+    };
+
+    const connectHost = async (isAutoReconnect: boolean) => {
+      const host = activeHostRef.current;
+      if (cancelled || connectingRef.current || !host) return;
+      connectingRef.current = true;
+      clearRetryTimer();
+
+      if (!isAutoReconnect) {
+        setDiagnostic({ phase: 'authenticating' });
+      }
+
+      const auth = await authenticateCockpitHost(host);
+      if (cancelled) {
+        connectingRef.current = false;
+        return;
+      }
 
       if (!auth.ok) {
+        connectingRef.current = false;
+        const isPermanentAuthError = auth.httpStatus === 401 || auth.httpStatus === 403;
+        if (isPermanentAuthError) {
+          authFailedRef.current = true;
+          setWsNotice(null);
+        }
+
         setDiagnostic({
           phase: 'error',
           transportMode: auth.transportMode,
@@ -187,34 +275,44 @@ export default function App() {
           resolvedHttpUrl: auth.resolvedHttpUrl,
           resolvedWsUrl: auth.resolvedWsUrl,
         });
+
+        if (!isPermanentAuthError && (isAutoReconnect || hadConnectedRef.current)) {
+          scheduleAutoReconnect(auth.errorDetail || auth.errorTitle);
+        }
         return;
       }
 
-      setDiagnostic({
-        phase: 'opening-socket',
-        transportMode: auth.transportMode,
-        cockpitVersion: auth.cockpitVersion,
-        loggedInUser: auth.loggedInUser,
-        resolvedHttpUrl: auth.resolvedHttpUrl,
-        resolvedWsUrl: auth.resolvedWsUrl,
-      });
-
-      setLoadingManifests(true);
-      discoverCockpitPlugins(activeHost)
-        .then((discovered) => {
-          if (!cancelled) setPlugins(discovered);
-        })
-        .finally(() => {
-          if (!cancelled) setLoadingManifests(false);
+      if (!isAutoReconnect) {
+        setDiagnostic({
+          phase: 'opening-socket',
+          transportMode: auth.transportMode,
+          cockpitVersion: auth.cockpitVersion,
+          loggedInUser: auth.loggedInUser,
+          resolvedHttpUrl: auth.resolvedHttpUrl,
+          resolvedWsUrl: auth.resolvedWsUrl,
         });
+      }
 
+      if (!isAutoReconnect || pluginsCountRef.current === 0) {
+        setLoadingManifests(true);
+        discoverCockpitPlugins(host)
+          .then((discovered) => {
+            if (!cancelled) setPlugins(discovered);
+          })
+          .finally(() => {
+            if (!cancelled) setLoadingManifests(false);
+          });
+      }
+
+      sessionRef.current?.close();
       const sock = new CockpitSocketSession();
       sessionRef.current = sock;
 
       try {
-        await sock.connect(activeHost, {
-          onClose: (reason) => {
-            if (cancelled) return;
+        await sock.connect(host, {
+          onClose: (reason, wasManual) => {
+            if (cancelled || wasManual || sessionRef.current !== sock) return;
+            sessionRef.current = null;
             setDiagnostic((prev) =>
               prev.phase === 'connected'
                 ? {
@@ -225,22 +323,34 @@ export default function App() {
                   }
                 : prev
             );
+            if (hadConnectedRef.current && !authFailedRef.current) {
+              scheduleAutoReconnect(reason || 'WebSocket connection lost');
+            }
           },
           onError: (msg) => {
-            if (cancelled) return;
-            setDiagnostic((prev) => ({
-              ...prev,
-              phase: 'error',
-              errorTitle: 'Cockpit WebSocket Error',
-              errorDetail: msg,
-            }));
+            if (cancelled || sessionRef.current !== sock) return;
+            if (!hadConnectedRef.current) {
+              setDiagnostic((prev) => ({
+                ...prev,
+                phase: 'error',
+                errorTitle: 'Cockpit WebSocket Error',
+                errorDetail: msg,
+              }));
+            }
           },
         });
+
+        connectingRef.current = false;
 
         if (cancelled) {
           sock.close();
           return;
         }
+
+        const wasRecovered =
+          hadConnectedRef.current && (isAutoReconnect || reconnectAttemptRef.current > 0);
+        hadConnectedRef.current = true;
+        reconnectAttemptRef.current = 0;
 
         setDiagnostic({
           phase: 'connected',
@@ -251,13 +361,29 @@ export default function App() {
           resolvedWsUrl: auth.resolvedWsUrl,
         });
 
+        if (wasRecovered) {
+          setWsNotice({ kind: 'reconnected', hostLabel: host.label });
+          if (noticeTimerRef.current !== null) {
+            window.clearTimeout(noticeTimerRef.current);
+          }
+          noticeTimerRef.current = window.setTimeout(() => {
+            noticeTimerRef.current = null;
+            setWsNotice((curr) => (curr?.kind === 'reconnected' ? null : curr));
+          }, 3200);
+        } else {
+          setWsNotice(null);
+        }
+
         // Take two fast initial CPU samples so CPU % appears right away
         await pollMetricsOnce();
         window.setTimeout(() => {
           if (!cancelled) pollMetricsOnce();
         }, 900);
       } catch (err) {
+        connectingRef.current = false;
         if (cancelled) return;
+        const msg =
+          err instanceof Error ? err.message : 'Unable to establish Cockpit bridge.';
         setDiagnostic({
           phase: 'error',
           transportMode: auth.transportMode,
@@ -265,15 +391,48 @@ export default function App() {
           resolvedHttpUrl: auth.resolvedHttpUrl,
           resolvedWsUrl: auth.resolvedWsUrl,
           errorTitle: 'Failed to Open /cockpit/socket',
-          errorDetail: err instanceof Error ? err.message : 'Unable to establish Cockpit bridge.',
+          errorDetail: msg,
         });
+        if (isAutoReconnect || hadConnectedRef.current) {
+          scheduleAutoReconnect(msg);
+        }
       }
     };
 
-    connectHost();
+    triggerReconnectRef.current = () => {
+      if (cancelled || authFailedRef.current || connectingRef.current) return;
+      clearRetryTimer();
+      void connectHost(true);
+    };
+
+    const handleResumeOrOnline = () => {
+      if (cancelled) return;
+      if (document.visibilityState === 'hidden') return;
+      const sock = sessionRef.current;
+      if (sock?.isOpen()) {
+        // Probe immediately after screen wake / network change to catch dead WireGuard sockets
+        sock.sendPingNow();
+      } else if (hadConnectedRef.current && !authFailedRef.current && !connectingRef.current) {
+        triggerReconnectRef.current?.();
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleResumeOrOnline);
+    window.addEventListener('online', handleResumeOrOnline);
+
+    void connectHost(false);
 
     return () => {
       cancelled = true;
+      document.removeEventListener('visibilitychange', handleResumeOrOnline);
+      window.removeEventListener('online', handleResumeOrOnline);
+      clearRetryTimer();
+      if (noticeTimerRef.current !== null) {
+        window.clearTimeout(noticeTimerRef.current);
+        noticeTimerRef.current = null;
+      }
+      triggerReconnectRef.current = null;
+      connectingRef.current = false;
       sessionRef.current?.close();
       sessionRef.current = null;
     };
@@ -324,6 +483,18 @@ export default function App() {
       : [...activeHost.pinnedPluginIds, pluginId];
     const next = hosts.map((h) =>
       h.id === activeHost.id ? { ...h, pinnedPluginIds: pinned } : h
+    );
+    await persistHosts(next);
+  };
+
+  const handleToggleWebViewPlugin = async (pluginId: string) => {
+    if (!activeHost) return;
+    const current = activeHost.webViewPluginIds ?? [];
+    const updated = current.includes(pluginId)
+      ? current.filter((id) => id !== pluginId)
+      : [...current, pluginId];
+    const next = hosts.map((h) =>
+      h.id === activeHost.id ? { ...h, webViewPluginIds: updated } : h
     );
     await persistHosts(next);
   };
@@ -513,6 +684,7 @@ export default function App() {
                 setEditorOpen(true);
               }}
               onOpenPlugin={openPlugin}
+              onToggleWebView={handleToggleWebViewPlugin}
               onOpenTab={setActiveTab}
               onPowerAction={handlePowerAction}
             />
@@ -527,6 +699,7 @@ export default function App() {
               loadingManifests={loadingManifests}
               onSelectPlugin={setActivePlugin}
               onTogglePin={handleTogglePin}
+              onToggleWebView={handleToggleWebViewPlugin}
               onRefreshManifests={handleRefreshManifests}
               onReconnect={() => setConnectNonce((n) => n + 1)}
               onNavigateTab={setActiveTab}
@@ -642,6 +815,42 @@ export default function App() {
         initial={editingHost}
         onSave={handleSaveHost}
       />
+
+      {/* In-App WebSocket Connection Notification (never triggers phone notifications) */}
+      {wsNotice && (
+        <div
+          role="status"
+          aria-live="polite"
+          className={`fixed top-1.5 inset-x-3 sm:left-auto sm:right-4 sm:w-auto z-[60] max-w-md mx-auto sm:mx-0 px-3.5 py-2 rounded-xl border shadow-xl backdrop-blur-md flex items-center justify-between gap-3 text-xs font-medium ${
+            wsNotice.kind === 'reconnecting'
+              ? 'bg-[#1A1610]/95 border-amber-500/50 text-amber-200'
+              : 'bg-[#0F1E18]/95 border-emerald-500/50 text-emerald-200'
+          }`}
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            {wsNotice.kind === 'reconnecting' ? (
+              <WifiOff className="w-4 h-4 text-amber-400 shrink-0" />
+            ) : (
+              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+            )}
+            <span className="truncate">
+              {wsNotice.kind === 'reconnecting'
+                ? `Connection lost — reconnecting (attempt ${wsNotice.attempt})...`
+                : `Reconnected to ${wsNotice.hostLabel}`}
+            </span>
+          </div>
+          {wsNotice.kind === 'reconnecting' && (
+            <button
+              type="button"
+              onClick={() => triggerReconnectRef.current?.()}
+              className="min-h-[30px] px-2.5 rounded-lg bg-amber-500/20 border border-amber-500/40 text-amber-100 hover:bg-amber-500/30 inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+            >
+              <RefreshCw className="w-3 h-3 animate-spin" />
+              <span>Retry</span>
+            </button>
+          )}
+        </div>
+      )}
 
       {toast && (
         <div

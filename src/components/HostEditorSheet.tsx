@@ -100,6 +100,7 @@ export const HostConnectionForm: React.FC<HostFormFieldsProps> = ({
         forwardTargetHeader: proxyEnabled && forwardTargetHeader,
       },
       pinnedPluginIds: initial?.pinnedPluginIds ?? [],
+      webViewPluginIds: initial?.webViewPluginIds ?? [],
       lastConnectedAt: initial?.lastConnectedAt,
     };
   };

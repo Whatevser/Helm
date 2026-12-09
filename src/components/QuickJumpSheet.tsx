@@ -63,7 +63,13 @@ export const QuickJumpSheet: React.FC<QuickJumpSheetProps> = ({
       },
     ];
 
-    const pluginItems = plugins.map((p) => ({
+    const pinnedSet = new Set(host?.pinnedPluginIds ?? []);
+    const orderedPlugins = [
+      ...plugins.filter((p) => pinnedSet.has(p.id)),
+      ...plugins.filter((p) => !pinnedSet.has(p.id)),
+    ];
+
+    const pluginItems = orderedPlugins.map((p) => ({
       id: p.id,
       label: p.label,
       meta: `${p.packageName} · ${p.section} · ${p.path}`,
@@ -87,7 +93,7 @@ export const QuickJumpSheet: React.FC<QuickJumpSheetProps> = ({
         item.meta.toLowerCase().includes(q) ||
         Boolean(item.keywords && item.keywords.includes(q))
     );
-  }, [plugins, query, onOpenPlugin, onSelectTab]);
+  }, [host?.pinnedPluginIds, plugins, query, onOpenPlugin, onSelectTab]);
 
   return (
     <BottomSheet

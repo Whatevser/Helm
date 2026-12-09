@@ -21,6 +21,7 @@ export interface HostConnection {
   allowSelfSignedTls?: boolean;
   proxy: HostProxyConfig;
   pinnedPluginIds: string[];
+  webViewPluginIds?: string[];
   lastConnectedAt?: number;
 }
 

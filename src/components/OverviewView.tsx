@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import {
   AlertTriangle,
   ChevronRight,
+  Globe,
   HardDrive,
   Layers,
   Pause,
@@ -34,6 +35,7 @@ interface OverviewViewProps {
   onReconnect: () => void;
   onEditHost: () => void;
   onOpenPlugin: (plugin: DiscoveredPlugin) => void;
+  onToggleWebView: (pluginId: string) => void;
   onOpenTab: (tab: NavTabId) => void;
   onPowerAction: (action: 'reboot' | 'poweroff') => void;
 }
@@ -132,6 +134,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   onReconnect,
   onEditHost,
   onOpenPlugin,
+  onToggleWebView,
   onOpenTab,
   onPowerAction,
 }) => {
@@ -149,6 +152,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
       : null;
 
   const pinnedSet = new Set(host.pinnedPluginIds);
+  const webViewSet = new Set(host.webViewPluginIds ?? []);
   const quickPlugins = [
     ...plugins.filter((p) => pinnedSet.has(p.id)),
     ...plugins.filter((p) => !pinnedSet.has(p.id)),
@@ -431,29 +435,51 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                 </div>
               ) : (
                 <div className="divide-y divide-[#1E293B]">
-                  {quickPlugins.map((plugin) => (
-                    <button
-                      key={plugin.id}
-                      type="button"
-                      onClick={() => onOpenPlugin(plugin)}
-                      className="w-full min-h-[60px] px-5 py-3 flex items-center justify-between gap-3 text-left hover:bg-[#18212E] transition-colors cursor-pointer"
-                    >
-                      <div className="flex items-center gap-3 min-w-0">
-                        <div className="w-9 h-9 rounded-xl bg-[#0B0F14] border border-[#1E293B] flex items-center justify-center text-blue-400 shrink-0">
-                          <Layers className="w-4 h-4" />
-                        </div>
-                        <div className="min-w-0">
-                          <div className="text-sm font-medium text-[#E6EDF3] truncate">
-                            {plugin.label}
+                  {quickPlugins.map((plugin) => {
+                    const isWebViewDirect = webViewSet.has(plugin.id);
+                    return (
+                      <div
+                        key={plugin.id}
+                        className="min-h-[60px] px-5 py-3 flex items-center justify-between gap-3 hover:bg-[#18212E] transition-colors"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => onOpenPlugin(plugin)}
+                          className="flex-1 min-w-0 flex items-center gap-3 text-left cursor-pointer"
+                        >
+                          <div className="w-9 h-9 rounded-xl bg-[#0B0F14] border border-[#1E293B] flex items-center justify-center text-blue-400 shrink-0">
+                            <Layers className="w-4 h-4" />
                           </div>
-                          <div className="text-xs font-mono text-slate-400 truncate">
-                            {plugin.packageName} · {plugin.section}
+                          <div className="min-w-0">
+                            <div className="text-sm font-medium text-[#E6EDF3] truncate">
+                              {plugin.label}
+                            </div>
+                            <div className="text-xs font-mono text-slate-400 truncate">
+                              {plugin.packageName} · {plugin.section}
+                            </div>
                           </div>
-                        </div>
+                        </button>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={isWebViewDirect}
+                          onClick={() => onToggleWebView(plugin.id)}
+                          aria-label={
+                            isWebViewDirect
+                              ? `Disable direct WebView for ${plugin.label}`
+                              : `Open ${plugin.label} directly in WebView`
+                          }
+                          className={`min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center shrink-0 transition-all cursor-pointer ${
+                            isWebViewDirect
+                              ? 'bg-blue-500/15 border border-blue-500/45 text-blue-400 shadow-[0_0_12px_rgba(59,130,246,0.22)]'
+                              : 'border border-transparent text-slate-500 hover:text-slate-200 hover:bg-slate-800'
+                          }`}
+                        >
+                          <Globe className="w-4 h-4" />
+                        </button>
                       </div>
-                      <ChevronRight className="w-4 h-4 text-slate-500 shrink-0" />
-                    </button>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </section>

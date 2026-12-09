@@ -225,6 +225,7 @@ function buildRequestHeaders(
 
 export interface AuthHandshakeResult {
   ok: boolean;
+  httpStatus?: number;
   transportMode: TransportMode;
   cockpitVersion?: string;
   loggedInUser?: string;
@@ -299,6 +300,7 @@ export async function authenticateCockpitHost(host: HostConnection): Promise<Aut
       const isTlsErr = /ssl|cert|handshake|trust|pkix/i.test(nativeErr);
       return {
         ok: false,
+        httpStatus: 502,
         transportMode: transport.mode,
         resolvedHttpUrl,
         resolvedWsUrl,
@@ -318,6 +320,7 @@ export async function authenticateCockpitHost(host: HostConnection): Promise<Aut
       if (host.proxy?.enabled && host.proxy.authEnabled && !looksLikeCockpit) {
         return {
           ok: false,
+          httpStatus: 401,
           transportMode: transport.mode,
           resolvedHttpUrl,
           resolvedWsUrl,
@@ -329,6 +332,7 @@ export async function authenticateCockpitHost(host: HostConnection): Promise<Aut
 
       return {
         ok: false,
+        httpStatus: 401,
         transportMode: transport.mode,
         resolvedHttpUrl,
         resolvedWsUrl,
@@ -341,6 +345,7 @@ export async function authenticateCockpitHost(host: HostConnection): Promise<Aut
     if (loginRes.status === 403) {
       return {
         ok: false,
+        httpStatus: 403,
         transportMode: transport.mode,
         resolvedHttpUrl,
         resolvedWsUrl,
@@ -355,6 +360,7 @@ export async function authenticateCockpitHost(host: HostConnection): Promise<Aut
     if (!loginRes.ok) {
       return {
         ok: false,
+        httpStatus: loginRes.status,
         transportMode: transport.mode,
         resolvedHttpUrl,
         resolvedWsUrl,
@@ -558,9 +564,15 @@ interface NetStatSample {
  * supporting multiplexed `spawn` commands and interactive PTY shell channels.
  */
 export class CockpitSocketSession {
+  private static readonly PING_INTERVAL_MS = 20000;
+  private static readonly HEARTBEAT_TIMEOUT_MS = 55000;
+
   private ws: WebSocket | null = null;
   private seq = 1;
   private ready = false;
+  private manualClose = false;
+  private pingTimer: number | null = null;
+  private lastMessageAt = 0;
   private channels = new Map<string, ChannelHandler>();
   private readyWaiters: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
   private lastCpuSample: CpuStatSample | null = null;
@@ -570,13 +582,15 @@ export class CockpitSocketSession {
     host: HostConnection,
     callbacks: {
       onReady?: () => void;
-      onClose?: (reason?: string) => void;
+      onClose?: (reason?: string, wasManual?: boolean) => void;
       onError?: (message: string) => void;
     }
   ): Promise<void> {
     return new Promise((resolve, reject) => {
       const transport = configureAndroidBridge(host);
       const displayWsUrl = buildCockpitWebSocketUrl(host);
+      this.manualClose = false;
+      this.stopKeepalive();
       this.readyWaiters.push({ resolve, reject });
 
       try {
@@ -602,6 +616,7 @@ export class CockpitSocketSession {
       }, 10000);
 
       this.ws.onopen = () => {
+        this.lastMessageAt = Date.now();
         this.sendControl({
           command: 'init',
           version: 1,
@@ -610,6 +625,7 @@ export class CockpitSocketSession {
       };
 
       const dispatchFrame = (rawFrame: string) => {
+        this.lastMessageAt = Date.now();
         const nl = rawFrame.indexOf('\n');
         if (nl === -1) return;
 
@@ -631,6 +647,7 @@ export class CockpitSocketSession {
       };
 
       this.ws.onmessage = (event) => {
+        this.lastMessageAt = Date.now();
         if (typeof event.data === 'string') {
           dispatchFrame(event.data);
         } else if (event.data instanceof ArrayBuffer) {
@@ -652,7 +669,9 @@ export class CockpitSocketSession {
 
       this.ws.onclose = (ev) => {
         window.clearTimeout(openTimeout);
+        this.stopKeepalive();
         this.ready = false;
+        const wasManual = this.manualClose;
         const nativeErr = transport.api?.getLastUpstreamError?.();
         const reason = nativeErr || ev.reason || `Socket closed (code ${ev.code})`;
         this.flushReadyError(new Error(reason));
@@ -660,9 +679,43 @@ export class CockpitSocketSession {
           handler.onClose('disconnected');
         }
         this.channels.clear();
-        callbacks.onClose?.(reason);
+        callbacks.onClose?.(reason, wasManual);
       };
     });
+  }
+
+  private startKeepalive() {
+    this.stopKeepalive();
+    this.lastMessageAt = Date.now();
+    this.pingTimer = window.setInterval(() => {
+      if (!this.isOpen()) {
+        this.stopKeepalive();
+        return;
+      }
+      const idleMs = Date.now() - this.lastMessageAt;
+      if (idleMs > CockpitSocketSession.HEARTBEAT_TIMEOUT_MS) {
+        this.stopKeepalive();
+        try {
+          this.ws?.close(4000, 'Connection timed out (no heartbeat)');
+        } catch {
+          // ignore close failure
+        }
+        return;
+      }
+      this.sendControl({ command: 'ping' });
+    }, CockpitSocketSession.PING_INTERVAL_MS);
+  }
+
+  private stopKeepalive() {
+    if (this.pingTimer !== null) {
+      window.clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+  }
+
+  sendPingNow() {
+    if (!this.isOpen()) return;
+    this.sendControl({ command: 'ping' });
   }
 
   private handleControlFrame(
@@ -675,6 +728,7 @@ export class CockpitSocketSession {
     if (command === 'init') {
       window.clearTimeout(openTimeout);
       this.ready = true;
+      this.startKeepalive();
       const waiters = [...this.readyWaiters];
       this.readyWaiters = [];
       waiters.forEach((w) => w.resolve());
@@ -684,6 +738,11 @@ export class CockpitSocketSession {
 
     if (command === 'ping') {
       this.sendControl({ ...ctrl, command: 'pong' });
+      return;
+    }
+
+    if (command === 'pong') {
+      this.lastMessageAt = Date.now();
       return;
     }
 
@@ -720,12 +779,20 @@ export class CockpitSocketSession {
 
   private sendControl(frame: Record<string, unknown>) {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-    this.ws.send(`\n${JSON.stringify(frame)}`);
+    try {
+      this.ws.send(`\n${JSON.stringify(frame)}`);
+    } catch {
+      // socket will close and trigger reconnect
+    }
   }
 
   private sendChannel(channel: string, data: string) {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-    this.ws.send(`${channel}\n${data}`);
+    try {
+      this.ws.send(`${channel}\n${data}`);
+    } catch {
+      // socket will close and trigger reconnect
+    }
   }
 
   isOpen(): boolean {
@@ -1029,10 +1096,16 @@ export class CockpitSocketSession {
   }
 
   close() {
+    this.manualClose = true;
+    this.stopKeepalive();
     this.ready = false;
     this.channels.clear();
     if (this.ws) {
-      this.ws.close();
+      try {
+        this.ws.close();
+      } catch {
+        // ignore close failure
+      }
       this.ws = null;
     }
   }

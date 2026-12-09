@@ -7,6 +7,7 @@ import {
 interface HelmPluginRuntimeApi {
   isAvailable?: () => boolean;
   openPlugin?: (url: string, topCssPx: number) => void;
+  openPluginWithMode?: (url: string, topCssPx: number, initialMode: PluginRenderMode) => void;
   setRenderMode?: (mode: PluginRenderMode, topCssPx: number) => void;
   setOverlayVisible?: (open: boolean) => void;
   execAction?: (cmdJson: string) => void;
@@ -59,9 +60,31 @@ export function isNativePluginRuntimeAvailable(): boolean {
   return Boolean(window.HelmPluginRuntime?.isAvailable?.());
 }
 
-export function openNativePlugin(url: string, topCssPx: number): void {
+export function appendRawWebViewFlag(url: string): string {
+  if (!url) return url;
+  if (/(?:[?&])_helm_raw=1(?:&|#|$)/.test(url)) return url;
+  const hashIdx = url.indexOf('#');
+  const base = hashIdx >= 0 ? url.slice(0, hashIdx) : url;
+  const hash = hashIdx >= 0 ? url.slice(hashIdx) : '';
+  const joiner = base.includes('?') ? '&' : '?';
+  return `${base}${joiner}_helm_raw=1${hash}`;
+}
+
+export function openNativePlugin(
+  url: string,
+  topCssPx: number,
+  initialMode: PluginRenderMode = 'native'
+): void {
   ensureGlobalHooksInstalled();
-  window.HelmPluginRuntime?.openPlugin?.(url, Math.max(Math.round(topCssPx), 48));
+  const top = Math.max(Math.round(topCssPx), 48);
+  if (window.HelmPluginRuntime?.openPluginWithMode) {
+    window.HelmPluginRuntime.openPluginWithMode(url, top, initialMode);
+  } else {
+    window.HelmPluginRuntime?.openPlugin?.(url, top);
+    if (initialMode === 'webview') {
+      window.HelmPluginRuntime?.setRenderMode?.('webview', top);
+    }
+  }
 }
 
 export function setNativePluginRenderMode(mode: PluginRenderMode, topCssPx: number): void {
