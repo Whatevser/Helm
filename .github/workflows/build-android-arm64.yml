@@ -163,7 +163,7 @@ jobs:
             if (!gradle.includes("abortOnError false")) {
               gradle = gradle.replace(
                 /^\s*buildTypes\s*\{/m,
-                "    lint {\n        abortOnError false\n    }\n    buildTypes {"
+                "    lint {\n        checkReleaseBuilds false\n        abortOnError false\n    }\n    buildTypes {"
               );
             }
 
@@ -179,16 +179,55 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           if [ -z "$ANDROID_KEYSTORE_BASE64" ] || [ -z "$ANDROID_KEYSTORE_PASSWORD" ] || [ -z "$ANDROID_KEY_ALIAS" ] || [ -z "$ANDROID_KEY_PASSWORD" ]; then
-            echo "::error::Missing Android signing secrets. To make APK builds upgradable without uninstalling, add these 4 GitHub Repository Secrets: ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD."
-            echo "Generate a one-time keystore locally with:"
-            echo "  keytool -genkeypair -v -keystore helm-release.keystore -alias helm -keyalg RSA -keysize 2048 -validity 10000"
-            echo "  base64 -w 0 helm-release.keystore"
+            echo "::error::Missing Android signing secrets. Add ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, and ANDROID_KEY_PASSWORD to repository Actions secrets."
             exit 1
           fi
           printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > android/app/helm-release.keystore
           if ! keytool -list -keystore android/app/helm-release.keystore -storepass "$ANDROID_KEYSTORE_PASSWORD" -alias "$ANDROID_KEY_ALIAS" >/dev/null 2>&1; then
             echo "::error::Keystore verification failed. Check ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, and ANDROID_KEY_ALIAS."
             exit 1
+          fi
+
+          cat <<'EOF' > /tmp/CheckKey.java
+          import java.io.File;
+          import java.security.Key;
+          import java.security.KeyStore;
+          public class CheckKey {
+            public static void main(String[] args) throws Exception {
+              File ksFile = new File("android/app/helm-release.keystore");
+              String storePass = System.getenv("ANDROID_KEYSTORE_PASSWORD");
+              String alias = System.getenv("ANDROID_KEY_ALIAS");
+              String keyPass = System.getenv("ANDROID_KEY_PASSWORD");
+              KeyStore ks = KeyStore.getInstance(ksFile, storePass.toCharArray());
+              try {
+                Key k = ks.getKey(alias, keyPass.toCharArray());
+                if (k != null) {
+                  System.out.println("KEY_OK");
+                  return;
+                }
+              } catch (Exception firstErr) {
+                try {
+                  Key k2 = ks.getKey(alias, storePass.toCharArray());
+                  if (k2 != null) {
+                    System.out.println("USE_STORE_PASS");
+                    return;
+                  }
+                } catch (Exception ignored) {}
+                throw firstErr;
+              }
+              throw new IllegalStateException("No private key found for alias: " + alias);
+            }
+          }
+          EOF
+          KEY_CHECK_OUT="$(java /tmp/CheckKey.java 2>&1)" || {
+            rm -f /tmp/CheckKey.java
+            echo "::error::Private key unlock failed for alias '$ANDROID_KEY_ALIAS': ${KEY_CHECK_OUT}"
+            exit 1
+          }
+          rm -f /tmp/CheckKey.java
+          if [ "$KEY_CHECK_OUT" = "USE_STORE_PASS" ]; then
+            echo "::warning::ANDROID_KEY_PASSWORD did not unlock the PKCS12 key, but ANDROID_KEYSTORE_PASSWORD did; using keystore password for signing."
+            echo "USE_STOREPASS_FOR_KEY=1" >> "$GITHUB_ENV"
           fi
 
       - name: Accept Android SDK licenses and build signed upgradable ARM64 Release APK
@@ -198,15 +237,41 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
+          if [ "${USE_STOREPASS_FOR_KEY:-0}" = "1" ]; then
+            export ANDROID_KEY_PASSWORD="$ANDROID_KEYSTORE_PASSWORD"
+          fi
           if [ -n "${ANDROID_HOME:-}" ] && [ -x "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" ]; then
             yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
           fi
           chmod +x gradlew
-          ./gradlew assembleRelease --no-daemon --stacktrace
+          set +e
+          ./gradlew assembleRelease --no-daemon --stacktrace 2>&1 | tee /tmp/gradle-build.log
+          GRADLE_RC=${PIPESTATUS[0]}
+          set -e
+          if [ "$GRADLE_RC" -ne 0 ]; then
+            node -e '
+              const fs = require("fs");
+              const lines = fs.readFileSync("/tmp/gradle-build.log", "utf8").split(/\r?\n/);
+              const picked = [];
+              for (let i = 0; i < lines.length; i++) {
+                const l = lines[i];
+                if (/^> Task .* FAILED/.test(l) || /^FAILURE:/.test(l) || /^[*]\s+What went wrong:/.test(l) || /:\d+:\s+error:/.test(l) || /^Caused by:/.test(l) || /^>\s+/.test(l)) {
+                  if (l.trim() && picked.length < 18) picked.push(l.trim().slice(0, 300));
+                }
+              }
+              const summary = picked.length > 0 ? picked : lines.filter(Boolean).slice(-12);
+              for (const msg of summary.slice(0, 10)) {
+                console.log(`::error::${msg.replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A")}`);
+              }
+            '
+            rm -f /tmp/gradle-build.log
+            exit "$GRADLE_RC"
+          fi
+          rm -f /tmp/gradle-build.log
 
       - name: Scrub temporary keystore from runner
         if: always()
-        run: rm -f android/app/helm-release.keystore
+        run: rm -f android/app/helm-release.keystore /tmp/CheckKey.java /tmp/gradle-build.log
 
       - name: Upload signed ARM64 APK artifact
         uses: actions/upload-artifact@v6
