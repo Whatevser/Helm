@@ -23,6 +23,14 @@ interface HelmAndroidBridgeApi {
     cockpitTargetHeader: string,
     allowSelfSignedTls: boolean
   ) => string;
+  configureTargetWithProxy?: (
+    targetBaseUrl: string,
+    forwardProxyUrl: string,
+    forwardProxyAuthHeader: string,
+    reverseProxyAuthHeader: string,
+    cockpitTargetHeader: string,
+    allowSelfSignedTls: boolean
+  ) => string;
   clearSession?: () => void;
   getLastUpstreamError?: () => string;
   setKeepAliveActive?: (active: boolean, hostLabel: string) => void;
@@ -102,10 +110,36 @@ export function buildUpstreamCockpitUrl(
   return `${host.protocol}://${cleanHost}:${host.port}`;
 }
 
+export function getEffectiveProxyMode(
+  host: Pick<HostConnection, 'proxy'>
+): 'forward' | 'reverse' {
+  return host.proxy?.mode === 'reverse' ? 'reverse' : 'forward';
+}
+
+export function isForwardProxyEnabled(
+  host: Pick<HostConnection, 'proxy'>
+): boolean {
+  return Boolean(
+    host.proxy?.enabled &&
+      isValidProxyUrl(host.proxy.url) &&
+      getEffectiveProxyMode(host) === 'forward'
+  );
+}
+
+export function isReverseProxyEnabled(
+  host: Pick<HostConnection, 'proxy'>
+): boolean {
+  return Boolean(
+    host.proxy?.enabled &&
+      isValidProxyUrl(host.proxy.url) &&
+      getEffectiveProxyMode(host) === 'reverse'
+  );
+}
+
 export function buildCockpitBaseUrl(
   host: Pick<HostConnection, 'protocol' | 'hostname' | 'port' | 'proxy'>
 ): string {
-  if (host.proxy?.enabled && isValidProxyUrl(host.proxy.url)) {
+  if (isReverseProxyEnabled(host)) {
     return normalizeProxyUrl(host.proxy.url);
   }
   return buildUpstreamCockpitUrl(host);
@@ -119,6 +153,16 @@ export function buildCockpitWebSocketUrl(
   return `${wsBase}/cockpit/socket`;
 }
 
+export function formatResolvedEndpointLabel(
+  host: Pick<HostConnection, 'protocol' | 'hostname' | 'port' | 'proxy'>
+): string {
+  const base = buildCockpitBaseUrl(host);
+  if (isForwardProxyEnabled(host)) {
+    return `${base} via ${normalizeProxyUrl(host.proxy.url)}`;
+  }
+  return base;
+}
+
 /**
  * Registers HTTP Basic Auth credentials with the legacy WebView auth handler
  * and configures the native 127.0.0.1 loopback bridge when running inside the Android APK.
@@ -126,7 +170,7 @@ export function buildCockpitWebSocketUrl(
 export function syncNativeAndroidProxyAuth(host: HostConnection): void {
   const authBridge = typeof window !== 'undefined' ? window.HelmAndroidAuth : undefined;
   if (authBridge) {
-    if (host.proxy?.enabled && host.proxy.authEnabled && isValidProxyUrl(host.proxy.url)) {
+    if (isReverseProxyEnabled(host) && host.proxy.authEnabled) {
       try {
         const parsed = new URL(normalizeProxyUrl(host.proxy.url));
         authBridge.setBasicAuth?.(parsed.host, host.proxy.username, host.proxy.password);
@@ -159,21 +203,35 @@ function configureAndroidBridge(host: HostConnection): {
     };
   }
 
+  const forwardProxy = isForwardProxyEnabled(host);
+  const reverseProxy = isReverseProxyEnabled(host);
   const proxyBasicAuth =
     host.proxy?.enabled && host.proxy.authEnabled && host.proxy.username
       ? encodeBasicAuth(host.proxy.username, host.proxy.password)
       : '';
   const targetHeader =
-    host.proxy?.enabled && host.proxy.forwardTargetHeader
+    reverseProxy && host.proxy.forwardTargetHeader
       ? buildUpstreamCockpitUrl(host)
       : '';
 
-  const res = active.api.configureTarget?.(
-    directHttpBase,
-    proxyBasicAuth,
-    targetHeader,
-    Boolean(host.allowSelfSignedTls)
-  );
+  let res: string | undefined;
+  if (active.api.configureTargetWithProxy) {
+    res = active.api.configureTargetWithProxy(
+      directHttpBase,
+      forwardProxy ? normalizeProxyUrl(host.proxy.url) : '',
+      forwardProxy ? proxyBasicAuth : '',
+      reverseProxy ? proxyBasicAuth : '',
+      targetHeader,
+      Boolean(host.allowSelfSignedTls)
+    );
+  } else {
+    res = active.api.configureTarget?.(
+      directHttpBase,
+      reverseProxy ? proxyBasicAuth : '',
+      targetHeader,
+      Boolean(host.allowSelfSignedTls)
+    );
+  }
 
   if (res && res !== 'ok') {
     return {
@@ -206,17 +264,18 @@ function buildRequestHeaders(
     headers['X-Helm-Bridge-Token'] = bridgeToken;
   }
 
-  if (host.proxy?.enabled && host.proxy.forwardTargetHeader) {
+  const reverseProxy = isReverseProxyEnabled(host);
+  if (reverseProxy && host.proxy.forwardTargetHeader) {
     headers['X-Cockpit-Target'] = buildUpstreamCockpitUrl(host);
   }
 
-  const hasProxyAuth = Boolean(
-    host.proxy?.enabled && host.proxy.authEnabled && host.proxy.username
+  const hasReverseProxyAuth = Boolean(
+    reverseProxy && host.proxy.authEnabled && host.proxy.username
   );
 
   if (mode === 'cockpit-login') {
     headers['X-Superuser'] = 'any';
-    if (hasProxyAuth) {
+    if (hasReverseProxyAuth) {
       headers['Authorization'] = encodeBasicAuth(host.proxy.username, host.proxy.password);
       if (!host.proxy.useSameCredsForCockpit && host.username) {
         headers['X-Authorize'] = encodeBasicAuth(host.username, host.password);
@@ -227,7 +286,7 @@ function buildRequestHeaders(
     return headers;
   }
 
-  if (mode === 'session' && hasProxyAuth) {
+  if (mode === 'session' && hasReverseProxyAuth) {
     headers['Authorization'] = encodeBasicAuth(host.proxy.username, host.proxy.password);
   }
 
@@ -247,7 +306,7 @@ export interface AuthHandshakeResult {
 }
 
 export async function authenticateCockpitHost(host: HostConnection): Promise<AuthHandshakeResult> {
-  const resolvedHttpUrl = buildCockpitBaseUrl(host);
+  const resolvedHttpUrl = formatResolvedEndpointLabel(host);
   const resolvedWsUrl = buildCockpitWebSocketUrl(host);
 
   if (!isValidHostnameInput(host.hostname)) {
@@ -268,7 +327,7 @@ export async function authenticateCockpitHost(host: HostConnection): Promise<Aut
       resolvedHttpUrl,
       resolvedWsUrl,
       errorTitle: 'Invalid proxy URL',
-      errorDetail: 'Enter a full https:// or http:// proxy address.',
+      errorDetail: 'Enter a full https:// or http:// proxy address (e.g. https://proxy.example.com:56335).',
     };
   }
 
@@ -290,7 +349,7 @@ export async function authenticateCockpitHost(host: HostConnection): Promise<Aut
     transport.mode === 'direct' &&
     typeof window !== 'undefined' &&
     window.location.protocol === 'https:' &&
-    resolvedHttpUrl.startsWith('http://');
+    buildCockpitBaseUrl(host).startsWith('http://');
 
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), 12000);
@@ -309,15 +368,20 @@ export async function authenticateCockpitHost(host: HostConnection): Promise<Aut
         transport.api?.getLastUpstreamError?.() ||
         (await loginRes.text().catch(() => '')).trim();
       const isTlsErr = /ssl|cert|handshake|trust|pkix/i.test(nativeErr);
+      const isProxyAuthErr = /407|proxy authentication/i.test(nativeErr);
       return {
         ok: false,
         httpStatus: 502,
         transportMode: transport.mode,
         resolvedHttpUrl,
         resolvedWsUrl,
-        errorTitle: isTlsErr ? 'TLS Certificate Rejected' : 'Upstream Connection Failed',
+        errorTitle: isProxyAuthErr
+          ? 'Proxy Authentication Failed (407)'
+          : isTlsErr
+          ? 'TLS Certificate Rejected'
+          : 'Upstream Connection Failed',
         errorDetail: isTlsErr
-          ? `${nativeErr}. Enable "Allow Self-Signed HTTPS Certificate" in this host's settings if Cockpit uses its default certificate.`
+          ? `${nativeErr}. Enable "Allow Self-Signed HTTPS Certificate" in this host's settings if your proxy or Cockpit uses a self-signed certificate.`
           : nativeErr || `Android bridge could not reach ${resolvedHttpUrl}.`,
       };
     }
@@ -328,7 +392,7 @@ export async function authenticateCockpitHost(host: HostConnection): Promise<Aut
         wwwAuth.toLowerCase().includes('cockpit') ||
         loginRes.headers.has('x-cockpit-version');
 
-      if (host.proxy?.enabled && host.proxy.authEnabled && !looksLikeCockpit) {
+      if (isReverseProxyEnabled(host) && host.proxy.authEnabled && !looksLikeCockpit) {
         return {
           ok: false,
           httpStatus: 401,

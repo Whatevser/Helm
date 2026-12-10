@@ -844,6 +844,28 @@ public class MainActivity extends BridgeActivity {
         }
 
         @JavascriptInterface
+        public String configureTargetWithProxy(
+                String targetBaseUrl,
+                String forwardProxyUrl,
+                String forwardProxyAuthHeader,
+                String reverseProxyAuthHeader,
+                String cockpitTargetHeader,
+                boolean allowSelfSignedTls
+        ) {
+            if (loopbackProxy == null) {
+                return "Loopback bridge not running";
+            }
+            return loopbackProxy.configureTargetWithProxy(
+                    targetBaseUrl,
+                    forwardProxyUrl,
+                    forwardProxyAuthHeader,
+                    reverseProxyAuthHeader,
+                    cockpitTargetHeader,
+                    allowSelfSignedTls
+            );
+        }
+
+        @JavascriptInterface
         public void clearSession() {
             if (loopbackProxy != null) {
                 loopbackProxy.clearSession();

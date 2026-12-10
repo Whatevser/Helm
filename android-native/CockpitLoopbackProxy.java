@@ -71,6 +71,10 @@ public class CockpitLoopbackProxy {
         final String proxyAuthHeader;
         final String cockpitTargetHeader;
         final boolean allowSelfSignedTls;
+        final String forwardProxyScheme;
+        final String forwardProxyHost;
+        final int forwardProxyPort;
+        final String forwardProxyAuthHeader;
 
         TargetConfig(
                 String scheme,
@@ -79,7 +83,11 @@ public class CockpitLoopbackProxy {
                 String basePath,
                 String proxyAuthHeader,
                 String cockpitTargetHeader,
-                boolean allowSelfSignedTls
+                boolean allowSelfSignedTls,
+                String forwardProxyScheme,
+                String forwardProxyHost,
+                int forwardProxyPort,
+                String forwardProxyAuthHeader
         ) {
             this.scheme = scheme;
             this.host = host;
@@ -88,11 +96,16 @@ public class CockpitLoopbackProxy {
             boolean isDefaultPort =
                     ("http".equals(scheme) && port == 80) ||
                     ("https".equals(scheme) && port == 443);
-            this.hostHeader = isDefaultPort ? host : (host + ":" + port);
+            String formattedHost = host.contains(":") && !host.startsWith("[") ? ("[" + host + "]") : host;
+            this.hostHeader = isDefaultPort ? formattedHost : (formattedHost + ":" + port);
             this.originHeader = scheme + "://" + this.hostHeader;
             this.proxyAuthHeader = proxyAuthHeader;
             this.cockpitTargetHeader = cockpitTargetHeader;
             this.allowSelfSignedTls = allowSelfSignedTls;
+            this.forwardProxyScheme = forwardProxyScheme;
+            this.forwardProxyHost = forwardProxyHost;
+            this.forwardProxyPort = forwardProxyPort;
+            this.forwardProxyAuthHeader = forwardProxyAuthHeader;
         }
     }
 
@@ -174,6 +187,24 @@ public class CockpitLoopbackProxy {
             String cockpitTargetHeader,
             boolean allowSelfSignedTls
     ) {
+        return configureTargetWithProxy(
+                targetBaseUrl,
+                "",
+                "",
+                proxyBasicAuthHeader,
+                cockpitTargetHeader,
+                allowSelfSignedTls
+        );
+    }
+
+    public synchronized String configureTargetWithProxy(
+            String targetBaseUrl,
+            String forwardProxyUrl,
+            String forwardProxyAuthHeader,
+            String reverseProxyAuthHeader,
+            String cockpitTargetHeader,
+            boolean allowSelfSignedTls
+    ) {
         try {
             if (targetBaseUrl == null || targetBaseUrl.trim().isEmpty()) {
                 return "Target URL is empty";
@@ -194,24 +225,63 @@ public class CockpitLoopbackProxy {
             String rawPath = uri.getRawPath();
             String basePath = rawPath != null ? rawPath.replaceAll("/+$", "") : "";
 
+            String fwdScheme = null;
+            String fwdHost = null;
+            int fwdPort = -1;
+            String fwdAuth = null;
+
+            if (forwardProxyUrl != null && !forwardProxyUrl.trim().isEmpty()) {
+                URI pUri = URI.create(forwardProxyUrl.trim());
+                String pScheme = pUri.getScheme() != null ? pUri.getScheme().toLowerCase(Locale.US) : "";
+                if (!"http".equals(pScheme) && !"https".equals(pScheme)) {
+                    return "Unsupported proxy scheme: " + pScheme;
+                }
+                String pHost = pUri.getHost();
+                if (pHost == null || pHost.isEmpty()) {
+                    return "Missing proxy host";
+                }
+                int pPort = pUri.getPort();
+                if (pPort <= 0) {
+                    pPort = "https".equals(pScheme) ? 443 : 80;
+                }
+                fwdScheme = pScheme;
+                fwdHost = pHost;
+                fwdPort = pPort;
+                if (forwardProxyAuthHeader != null && !forwardProxyAuthHeader.trim().isEmpty()) {
+                    fwdAuth = forwardProxyAuthHeader.trim();
+                }
+            }
+
             TargetConfig prev = this.target;
             TargetConfig next = new TargetConfig(
                     scheme,
                     host,
                     port,
                     basePath,
-                    proxyBasicAuthHeader != null && !proxyBasicAuthHeader.trim().isEmpty()
-                            ? proxyBasicAuthHeader.trim()
+                    reverseProxyAuthHeader != null && !reverseProxyAuthHeader.trim().isEmpty()
+                            ? reverseProxyAuthHeader.trim()
                             : null,
                     cockpitTargetHeader != null && !cockpitTargetHeader.trim().isEmpty()
                             ? cockpitTargetHeader.trim()
                             : null,
-                    allowSelfSignedTls
+                    allowSelfSignedTls,
+                    fwdScheme,
+                    fwdHost,
+                    fwdPort,
+                    fwdAuth
             );
+
+            boolean prevHasFwd = prev != null && prev.forwardProxyHost != null;
+            boolean nextHasFwd = next.forwardProxyHost != null;
+            boolean proxyChanged = prevHasFwd != nextHasFwd
+                    || (prevHasFwd && (!prev.forwardProxyHost.equals(next.forwardProxyHost)
+                    || prev.forwardProxyPort != next.forwardProxyPort
+                    || !prev.forwardProxyScheme.equals(next.forwardProxyScheme)));
 
             boolean hostChanged = prev == null
                     || !prev.originHeader.equals(next.originHeader)
-                    || !prev.basePath.equals(next.basePath);
+                    || !prev.basePath.equals(next.basePath)
+                    || proxyChanged;
             if (hostChanged) {
                 cookieJar.clear();
             }
@@ -220,7 +290,7 @@ public class CockpitLoopbackProxy {
             this.lastUpstreamError = "";
             return "ok";
         } catch (Exception e) {
-            return "Invalid target URL: " + e.getMessage();
+            return "Invalid target or proxy URL: " + e.getMessage();
         }
     }
 
@@ -450,6 +520,10 @@ public class CockpitLoopbackProxy {
                 }
             }
         } catch (Exception e) {
+            String msg = e.getClass().getSimpleName() + ": " + (e.getMessage() != null ? e.getMessage() : "Upstream error");
+            if (lastUpstreamError == null || lastUpstreamError.isEmpty()) {
+                lastUpstreamError = msg;
+            }
             try {
                 client.close();
             } catch (IOException ignored) {
@@ -457,31 +531,110 @@ public class CockpitLoopbackProxy {
         }
     }
 
-    private Socket openUpstreamSocket(TargetConfig cfg) throws Exception {
-        if ("https".equals(cfg.scheme)) {
-            SSLSocketFactory factory = createSslSocketFactory(cfg.allowSelfSignedTls);
-            Socket raw = new Socket();
-            raw.connect(new InetSocketAddress(cfg.host, cfg.port), CONNECT_TIMEOUT_MS);
-            SSLSocket ssl = (SSLSocket) factory.createSocket(raw, cfg.host, cfg.port, true);
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                SSLParameters params = ssl.getSSLParameters();
-                if (!isIpLiteral(cfg.host)) {
-                    params.setServerNames(Collections.singletonList(new SNIHostName(cfg.host)));
-                }
-                if (!cfg.allowSelfSignedTls) {
-                    params.setEndpointIdentificationAlgorithm("HTTPS");
-                }
-                ssl.setSSLParameters(params);
+    private SSLSocket wrapTlsSocket(Socket baseSocket, String host, int port, boolean allowSelfSignedTls) throws Exception {
+        SSLSocketFactory factory = createSslSocketFactory(allowSelfSignedTls);
+        SSLSocket ssl = (SSLSocket) factory.createSocket(baseSocket, host, port, true);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            SSLParameters params = ssl.getSSLParameters();
+            if (!isIpLiteral(host)) {
+                params.setServerNames(Collections.singletonList(new SNIHostName(host)));
             }
-            ssl.setSoTimeout(HTTP_READ_TIMEOUT_MS);
-            ssl.startHandshake();
-            return ssl;
+            if (!allowSelfSignedTls) {
+                params.setEndpointIdentificationAlgorithm("HTTPS");
+            }
+            ssl.setSSLParameters(params);
+        }
+        ssl.setSoTimeout(HTTP_READ_TIMEOUT_MS);
+        ssl.startHandshake();
+        return ssl;
+    }
+
+    private Socket openForwardProxyTunnel(TargetConfig cfg) throws Exception {
+        Socket proxySocket = new Socket();
+        proxySocket.connect(new InetSocketAddress(cfg.forwardProxyHost, cfg.forwardProxyPort), CONNECT_TIMEOUT_MS);
+        proxySocket.setSoTimeout(HTTP_READ_TIMEOUT_MS);
+
+        try {
+            if ("https".equals(cfg.forwardProxyScheme)) {
+                proxySocket = wrapTlsSocket(
+                        proxySocket,
+                        cfg.forwardProxyHost,
+                        cfg.forwardProxyPort,
+                        cfg.allowSelfSignedTls
+                );
+            }
+
+            String connectHost = cfg.host.contains(":") && !cfg.host.startsWith("[")
+                    ? ("[" + cfg.host + "]")
+                    : cfg.host;
+            String authority = connectHost + ":" + cfg.port;
+
+            StringBuilder req = new StringBuilder();
+            req.append("CONNECT ").append(authority).append(" HTTP/1.1\r\n");
+            req.append("Host: ").append(authority).append("\r\n");
+            req.append("Proxy-Connection: Keep-Alive\r\n");
+            if (cfg.forwardProxyAuthHeader != null && !cfg.forwardProxyAuthHeader.isEmpty()) {
+                req.append("Proxy-Authorization: ").append(cfg.forwardProxyAuthHeader).append("\r\n");
+            }
+            req.append("\r\n");
+
+            OutputStream proxyOut = proxySocket.getOutputStream();
+            proxyOut.write(req.toString().getBytes(StandardCharsets.ISO_8859_1));
+            proxyOut.flush();
+
+            // Read CONNECT response directly from raw InputStream (no BufferedInputStream over-read)
+            InputStream proxyIn = proxySocket.getInputStream();
+            String statusLine = readLine(proxyIn);
+            if (statusLine == null || statusLine.isEmpty()) {
+                throw new IOException("Empty CONNECT response from proxy " + cfg.forwardProxyHost + ":" + cfg.forwardProxyPort);
+            }
+            int code = parseStatusCode(statusLine);
+            String hdrLine;
+            while ((hdrLine = readLine(proxyIn)) != null && !hdrLine.isEmpty()) {
+                // drain CONNECT response headers
+            }
+
+            if (code == 407) {
+                throw new IOException("Proxy authentication failed (HTTP 407) at " + cfg.forwardProxyHost + ":" + cfg.forwardProxyPort);
+            }
+            if (code < 200 || code >= 300) {
+                throw new IOException("Proxy CONNECT to " + authority + " failed (" + statusLine + ")");
+            }
+
+            if ("https".equals(cfg.scheme)) {
+                return wrapTlsSocket(proxySocket, cfg.host, cfg.port, cfg.allowSelfSignedTls);
+            }
+            return proxySocket;
+        } catch (Exception e) {
+            try {
+                proxySocket.close();
+            } catch (IOException ignored) {
+            }
+            throw e;
+        }
+    }
+
+    private Socket openUpstreamSocket(TargetConfig cfg) throws Exception {
+        if (cfg.forwardProxyHost != null && !cfg.forwardProxyHost.isEmpty()) {
+            return openForwardProxyTunnel(cfg);
         }
 
-        Socket sock = new Socket();
-        sock.connect(new InetSocketAddress(cfg.host, cfg.port), CONNECT_TIMEOUT_MS);
-        sock.setSoTimeout(HTTP_READ_TIMEOUT_MS);
-        return sock;
+        Socket raw = new Socket();
+        raw.connect(new InetSocketAddress(cfg.host, cfg.port), CONNECT_TIMEOUT_MS);
+        raw.setSoTimeout(HTTP_READ_TIMEOUT_MS);
+
+        if ("https".equals(cfg.scheme)) {
+            try {
+                return wrapTlsSocket(raw, cfg.host, cfg.port, cfg.allowSelfSignedTls);
+            } catch (Exception e) {
+                try {
+                    raw.close();
+                } catch (IOException ignored) {
+                }
+                throw e;
+            }
+        }
+        return raw;
     }
 
     private boolean isIpLiteral(String host) {

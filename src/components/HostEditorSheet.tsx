@@ -37,6 +37,9 @@ export const HostConnectionForm: React.FC<HostFormFieldsProps> = ({
   );
 
   const [proxyEnabled, setProxyEnabled] = useState(initial?.proxy.enabled ?? false);
+  const [proxyMode, setProxyMode] = useState<'forward' | 'reverse'>(
+    initial?.proxy.mode === 'reverse' ? 'reverse' : 'forward'
+  );
   const [proxyUrl, setProxyUrl] = useState(initial?.proxy.url ?? '');
   const [proxyAuthEnabled, setProxyAuthEnabled] = useState(initial?.proxy.authEnabled ?? true);
   const [proxyUsername, setProxyUsername] = useState(initial?.proxy.username ?? '');
@@ -67,6 +70,7 @@ export const HostConnectionForm: React.FC<HostFormFieldsProps> = ({
     setShellUser(initial.shellUser ?? '');
     setAllowSelfSignedTls(Boolean(initial.allowSelfSignedTls));
     setProxyEnabled(initial.proxy.enabled);
+    setProxyMode(initial.proxy.mode === 'reverse' ? 'reverse' : 'forward');
     setProxyUrl(initial.proxy.url);
     setProxyAuthEnabled(initial.proxy.authEnabled);
     setProxyUsername(initial.proxy.username);
@@ -95,12 +99,13 @@ export const HostConnectionForm: React.FC<HostFormFieldsProps> = ({
       allowSelfSignedTls,
       proxy: {
         enabled: proxyEnabled,
+        mode: proxyMode,
         url: normalizeProxyUrl(proxyUrl),
         authEnabled: proxyEnabled && proxyAuthEnabled,
         username: proxyUsername.trim(),
         password: proxyPassword,
         useSameCredsForCockpit: proxyEnabled && proxyAuthEnabled && useSameCreds,
-        forwardTargetHeader: proxyEnabled && forwardTargetHeader,
+        forwardTargetHeader: proxyEnabled && proxyMode === 'reverse' && forwardTargetHeader,
       },
       pinnedPluginIds: initial?.pinnedPluginIds ?? [],
       webViewPluginIds: initial?.webViewPluginIds ?? [],
@@ -167,6 +172,7 @@ export const HostConnectionForm: React.FC<HostFormFieldsProps> = ({
     port: Math.min(Math.max(parseInt(port, 10) || 9090, 1), 65535),
     proxy: {
       enabled: proxyEnabled,
+      mode: proxyMode,
       url: normalizeProxyUrl(proxyUrl),
       authEnabled: proxyAuthEnabled,
       username: proxyUsername,
@@ -268,7 +274,7 @@ export const HostConnectionForm: React.FC<HostFormFieldsProps> = ({
               <span>HTTPS Proxy</span>
             </div>
             <p className="text-xs text-slate-400">
-              Connect through an authenticated external HTTPS reverse proxy
+              Tunnel to local LAN IPs via HTTPS/HTTP CONNECT proxy or use a reverse proxy
             </p>
           </div>
           <button
@@ -286,13 +292,50 @@ export const HostConnectionForm: React.FC<HostFormFieldsProps> = ({
 
         {proxyEnabled && (
           <div className="space-y-3">
+            <div className="space-y-1.5">
+              <span className="block text-xs font-medium text-slate-300">Proxy Mode</span>
+              <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-[#0B0F14] border border-[#1E293B]">
+                <button
+                  type="button"
+                  onClick={() => setProxyMode('forward')}
+                  className={`min-h-[40px] px-2.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+                    proxyMode === 'forward'
+                      ? 'bg-[#1E293B] text-white'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  Forward Proxy (CONNECT)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setProxyMode('reverse')}
+                  className={`min-h-[40px] px-2.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+                    proxyMode === 'reverse'
+                      ? 'bg-[#1E293B] text-white'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  Reverse Proxy
+                </button>
+              </div>
+              <p className="text-[11px] text-slate-500">
+                {proxyMode === 'forward'
+                  ? 'Connects to the proxy host:port and opens an HTTP CONNECT tunnel to your local Cockpit IP & port.'
+                  : 'Sends Cockpit requests directly to the reverse proxy URL.'}
+              </p>
+            </div>
+
             <label className="block space-y-1.5">
-              <span className="text-xs font-medium text-slate-300">Proxy HTTPS URL</span>
+              <span className="text-xs font-medium text-slate-300">Proxy URL</span>
               <input
                 type="url"
                 value={proxyUrl}
                 onChange={(e) => setProxyUrl(e.target.value)}
-                placeholder="https://cockpit.yourdomain.com"
+                placeholder={
+                  proxyMode === 'forward'
+                    ? 'https://proxy.example.com:56335'
+                    : 'https://cockpit.yourdomain.com'
+                }
                 autoCapitalize="none"
                 autoCorrect="off"
                 className="w-full min-h-[44px] px-3.5 rounded-xl bg-[#0B0F14] border border-[#1E293B] text-sm font-mono text-[#E6EDF3] placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500"
@@ -369,17 +412,19 @@ export const HostConnectionForm: React.FC<HostFormFieldsProps> = ({
               </div>
             )}
 
-            <label className="flex items-start gap-2.5 text-xs text-slate-400 cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={forwardTargetHeader}
-                onChange={(e) => setForwardTargetHeader(e.target.checked)}
-                className="mt-0.5 w-4 h-4 accent-blue-600 rounded shrink-0"
-              />
-              <span>
-                Send <code className="font-mono text-slate-300">X-Cockpit-Target</code> header ({buildUpstreamCockpitUrl(previewHost)})
-              </span>
-            </label>
+            {proxyMode === 'reverse' && (
+              <label className="flex items-start gap-2.5 text-xs text-slate-400 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={forwardTargetHeader}
+                  onChange={(e) => setForwardTargetHeader(e.target.checked)}
+                  className="mt-0.5 w-4 h-4 accent-blue-600 rounded shrink-0"
+                />
+                <span>
+                  Send <code className="font-mono text-slate-300">X-Cockpit-Target</code> header ({buildUpstreamCockpitUrl(previewHost)})
+                </span>
+              </label>
+            )}
           </div>
         )}
       </div>
@@ -448,6 +493,12 @@ export const HostConnectionForm: React.FC<HostFormFieldsProps> = ({
 
       {/* Resolved Endpoint Preview */}
       <div className="rounded-xl bg-[#0B0F14] border border-[#1E293B] p-3 font-mono text-[11px] space-y-1 text-slate-400 break-all">
+        {proxyEnabled && proxyMode === 'forward' && isValidProxyUrl(proxyUrl) && (
+          <div>
+            <span className="text-slate-500">Tunnel:</span> {normalizeProxyUrl(proxyUrl)} →{' '}
+            {previewHost.hostname}:{previewHost.port}
+          </div>
+        )}
         <div>
           <span className="text-slate-500">HTTP:</span> {buildCockpitBaseUrl(previewHost)}/cockpit/login
         </div>

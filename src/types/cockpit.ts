@@ -2,6 +2,7 @@ export type NavTabId = 'overview' | 'plugins' | 'logs' | 'terminal' | 'hosts';
 
 export interface HostProxyConfig {
   enabled: boolean;
+  mode?: 'forward' | 'reverse';
   url: string;
   authEnabled: boolean;
   username: string;
