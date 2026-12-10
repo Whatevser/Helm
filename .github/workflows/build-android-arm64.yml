@@ -51,9 +51,11 @@ jobs:
           npx cap add android
           npx cap sync android
 
-      - name: Configure ARM64 ABI, cleartext HTTP, cookies, and native Proxy Basic Auth
+      - name: Configure ARM64 ABI, notifications, signing, and versioning
+        env:
+          BUILD_RUN_NUMBER: ${{ github.run_number }}
         run: |
-          mkdir -p android/app/src/main/res/xml
+          mkdir -p android/app/src/main/res/xml android/app/src/main/res/drawable
           cat <<'EOF' > android/app/src/main/res/xml/network_security_config.xml
           <?xml version="1.0" encoding="utf-8"?>
           <network-security-config>
@@ -69,7 +71,9 @@ jobs:
           mkdir -p android/app/src/main/java/dev/helm/cockpit android/app/src/main/assets
           cp android-native/CockpitLoopbackProxy.java android/app/src/main/java/dev/helm/cockpit/CockpitLoopbackProxy.java
           cp android-native/HelmKeepAliveService.java android/app/src/main/java/dev/helm/cockpit/HelmKeepAliveService.java
+          cp android-native/HelmNotificationHelper.java android/app/src/main/java/dev/helm/cockpit/HelmNotificationHelper.java
           cp android-native/MainActivity.java android/app/src/main/java/dev/helm/cockpit/MainActivity.java
+          cp android-native/ic_stat_helm_terminal.xml android/app/src/main/res/drawable/ic_stat_helm_terminal.xml
           cp android-native/helm-semantic-bridge.js android/app/src/main/assets/helm-semantic-bridge.js
           cp android-native/helm-download-bridge.js android/app/src/main/assets/helm-download-bridge.js
           cp android-native/helm-mobile-fallback.css android/app/src/main/assets/helm-mobile-fallback.css
@@ -86,6 +90,7 @@ jobs:
               );
             }
             const perms = [
+              "android.permission.POST_NOTIFICATIONS",
               "android.permission.FOREGROUND_SERVICE",
               "android.permission.FOREGROUND_SERVICE_DATA_SYNC",
               "android.permission.WAKE_LOCK",
@@ -108,29 +113,91 @@ jobs:
             }
             fs.writeFileSync(manifestPath, manifest);
 
+            const runNum = Math.max(1, parseInt(process.env.BUILD_RUN_NUMBER || "1", 10) || 1);
+            const versionCode = 100 + runNum;
+            const versionName = `1.0.${runNum}`;
+
             const gradlePath = "android/app/build.gradle";
             let gradle = fs.readFileSync(gradlePath, "utf8");
+
             if (!gradle.includes("arm64-v8a")) {
               gradle = gradle.replace(
                 "defaultConfig {",
                 "defaultConfig {\n        ndk {\n            abiFilters \"arm64-v8a\"\n        }"
               );
-              fs.writeFileSync(gradlePath, gradle);
             }
+            if (/versionCode\s+\d+/.test(gradle)) {
+              gradle = gradle.replace(/versionCode\s+\d+/, `versionCode ${versionCode}`);
+            } else {
+              gradle = gradle.replace("defaultConfig {", `defaultConfig {\n        versionCode ${versionCode}`);
+            }
+            if (/versionName\s+"[^"]+"/.test(gradle)) {
+              gradle = gradle.replace(/versionName\s+"[^"]+"/, `versionName "${versionName}"`);
+            } else {
+              gradle = gradle.replace("defaultConfig {", `defaultConfig {\n        versionName "${versionName}"`);
+            }
+
+            if (!gradle.includes("signingConfigs {")) {
+              const signingBlock = [
+                "    signingConfigs {",
+                "        release {",
+                "            storeFile file(\"helm-release.keystore\")",
+                "            storePassword System.getenv(\"ANDROID_KEYSTORE_PASSWORD\")",
+                "            keyAlias System.getenv(\"ANDROID_KEY_ALIAS\")",
+                "            keyPassword System.getenv(\"ANDROID_KEY_PASSWORD\")",
+                "        }",
+                "    }",
+                "    buildTypes {"
+              ].join("\n");
+              gradle = gradle.replace(/^\s*buildTypes\s*\{/m, signingBlock);
+            }
+            if (!gradle.includes("signingConfig signingConfigs.release")) {
+              gradle = gradle.replace(
+                /(buildTypes\s*\{\s*release\s*\{)/,
+                "$1\n            signingConfig signingConfigs.release"
+              );
+            }
+
+            fs.writeFileSync(gradlePath, gradle);
+            console.log(`Configured Android build: versionCode=${versionCode}, versionName=${versionName}`);
           '
 
-      - name: Accept Android SDK licenses and build ARM64 Debug APK
+      - name: Decode persistent Android signing keystore from GitHub Secrets
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ] || [ -z "$ANDROID_KEYSTORE_PASSWORD" ] || [ -z "$ANDROID_KEY_ALIAS" ] || [ -z "$ANDROID_KEY_PASSWORD" ]; then
+            echo "::error::Missing Android signing secrets. To make APK builds upgradable without uninstalling, add these 4 GitHub Repository Secrets: ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD."
+            echo "Generate a one-time keystore locally with:"
+            echo "  keytool -genkeypair -v -keystore helm-release.keystore -alias helm -keyalg RSA -keysize 2048 -validity 10000"
+            echo "  base64 -w 0 helm-release.keystore"
+            exit 1
+          fi
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > android/app/helm-release.keystore
+
+      - name: Accept Android SDK licenses and build signed upgradable ARM64 Release APK
         working-directory: android
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           if [ -n "${ANDROID_HOME:-}" ] && [ -x "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" ]; then
             yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
           fi
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon --stacktrace
+          ./gradlew assembleRelease --no-daemon --stacktrace
 
-      - name: Upload ARM64 APK artifact
+      - name: Scrub temporary keystore from runner
+        if: always()
+        run: rm -f android/app/helm-release.keystore
+
+      - name: Upload signed ARM64 APK artifact
         uses: actions/upload-artifact@v6
         with:
           name: helm-cockpit-arm64-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          path: android/app/build/outputs/apk/release/app-release.apk
           retention-days: 30

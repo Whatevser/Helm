@@ -7,8 +7,13 @@ import {
   Terminal as TerminalIcon,
   Trash2,
   User,
+  X,
 } from 'lucide-react';
 import { CockpitSocketSession, PtyHandle } from '../lib/cockpitClient';
+import {
+  clearNativeShellNotification,
+  updateNativeShellNotification,
+} from '../lib/pluginRuntime';
 import { ConnectionPhase, HostConnection } from '../types/cockpit';
 import { BottomSheet } from './BottomSheet';
 
@@ -18,6 +23,8 @@ interface TerminalViewProps {
   session: CockpitSocketSession | null;
   onReconnect: () => void;
   onChangeShellUser?: (username: string) => void;
+  onCloseShell?: () => void;
+  onShellActiveChange?: (active: boolean) => void;
 }
 
 const ACCESSORY_KEYS: Array<{ label: string; send: string }> = [
@@ -38,8 +45,44 @@ function stripAnsi(raw: string): string {
   return raw
     .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, '')
     .replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, '')
+    .replace(/\u001b[@-Z\\-_]/g, '')
     .replace(/\r\n/g, '\n')
     .replace(/\r/g, '');
+}
+
+function buildShellNotificationPreview(
+  buffer: string,
+  lastCommand: string
+): { summary: string; preview: string } {
+  const cleanLines = buffer
+    .split('\n')
+    .map((line) => line.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '').trimEnd())
+    .filter((line) => line.trim().length > 0);
+
+  const recent = cleanLines
+    .slice(-6)
+    .map((line) => (line.length > 96 ? `${line.slice(0, 93)}...` : line));
+
+  const latestLine = recent[recent.length - 1] || '';
+  const trimmedCmd = lastCommand.trim();
+
+  const summary = latestLine
+    ? trimmedCmd && !latestLine.includes(trimmedCmd)
+      ? `${trimmedCmd} · ${latestLine}`
+      : latestLine
+    : trimmedCmd
+    ? `Running: ${trimmedCmd}`
+    : 'Interactive shell ready';
+
+  const previewLines =
+    recent.length > 0
+      ? recent
+      : [trimmedCmd ? `$ ${trimmedCmd}` : 'Interactive shell session active'];
+
+  return {
+    summary: summary.length > 100 ? `${summary.slice(0, 97)}...` : summary,
+    preview: previewLines.join('\n'),
+  };
 }
 
 export const TerminalView: React.FC<TerminalViewProps> = ({
@@ -48,9 +91,12 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
   session,
   onReconnect,
   onChangeShellUser,
+  onCloseShell,
+  onShellActiveChange,
 }) => {
   const [buffer, setBuffer] = useState('');
   const [lineInput, setLineInput] = useState('');
+  const [lastCommand, setLastCommand] = useState('');
   const [ptyState, setPtyState] = useState<'idle' | 'open' | 'closed'>('idle');
   const [activeShellUser, setActiveShellUser] = useState<string>('');
   const [activeShellUid, setActiveShellUid] = useState<number | null>(null);
@@ -64,6 +110,8 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
   const ptyRef = useRef<PtyHandle | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const notifTimerRef = useRef<number | null>(null);
+  const lastNotifSentRef = useRef<number>(0);
 
   useEffect(() => {
     if (phase !== 'connected' || !session || !session.isOpen()) {
@@ -137,8 +185,55 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
       cancelled = true;
       handle?.close();
       ptyRef.current = null;
+      clearNativeShellNotification();
     };
   }, [phase, session, host.id, host.shellUser, host.username, restartNonce]);
+
+  useEffect(() => {
+    const isOpen = phase === 'connected' && ptyState === 'open';
+    onShellActiveChange?.(isOpen);
+    return () => {
+      onShellActiveChange?.(false);
+    };
+  }, [phase, ptyState, onShellActiveChange]);
+
+  const resolvedUserForNotif =
+    activeShellUser || host.shellUser || (host.username !== 'root' ? host.username : 'user');
+
+  // Stream throttled multi-line terminal preview to the Android Shell notification
+  useEffect(() => {
+    const isOpen = phase === 'connected' && ptyState === 'open';
+    if (!isOpen) {
+      if (notifTimerRef.current !== null) {
+        window.clearTimeout(notifTimerRef.current);
+        notifTimerRef.current = null;
+      }
+      clearNativeShellNotification();
+      return;
+    }
+
+    const title = `Shell · ${resolvedUserForNotif}@${host.label}`;
+    const pushNow = () => {
+      notifTimerRef.current = null;
+      lastNotifSentRef.current = Date.now();
+      const { summary, preview } = buildShellNotificationPreview(buffer, lastCommand);
+      updateNativeShellNotification(title, summary, preview);
+    };
+
+    const elapsed = Date.now() - lastNotifSentRef.current;
+    if (elapsed >= 600) {
+      pushNow();
+    } else if (notifTimerRef.current === null) {
+      notifTimerRef.current = window.setTimeout(pushNow, 600 - elapsed);
+    }
+
+    return () => {
+      if (notifTimerRef.current !== null) {
+        window.clearTimeout(notifTimerRef.current);
+        notifTimerRef.current = null;
+      }
+    };
+  }, [phase, ptyState, buffer, lastCommand, resolvedUserForNotif, host.label]);
 
   useEffect(() => {
     if (scrollRef.current) {
@@ -172,6 +267,9 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
   const sendLine = (e: React.FormEvent) => {
     e.preventDefault();
     if (!ptyRef.current) return;
+    if (lineInput.trim()) {
+      setLastCommand(lineInput.trim());
+    }
     ptyRef.current.write(`${lineInput}\n`);
     setLineInput('');
   };
@@ -220,15 +318,18 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
               : 'PTY closed'}
           </div>
         </div>
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex items-center gap-1 shrink-0">
           <button
             type="button"
-            onClick={() => setRestartNonce((n) => n + 1)}
+            onClick={() => {
+              setLastCommand('');
+              setRestartNonce((n) => n + 1);
+            }}
             aria-label="Restart shell session"
             className="min-h-[38px] px-2.5 rounded-lg text-xs text-slate-400 hover:text-white hover:bg-slate-800 inline-flex items-center gap-1.5 cursor-pointer"
           >
             <RefreshCw className="w-3.5 h-3.5" />
-            <span>Restart</span>
+            <span className="hidden sm:inline">Restart</span>
           </button>
           <button
             type="button"
@@ -237,8 +338,23 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
             className="min-h-[38px] px-2.5 rounded-lg text-xs text-slate-400 hover:text-white hover:bg-slate-800 inline-flex items-center gap-1.5 cursor-pointer"
           >
             <Trash2 className="w-3.5 h-3.5" />
-            <span>Clear</span>
+            <span className="hidden sm:inline">Clear</span>
           </button>
+          {onCloseShell && (
+            <button
+              type="button"
+              onClick={() => {
+                ptyRef.current?.close();
+                clearNativeShellNotification();
+                onCloseShell();
+              }}
+              aria-label="Close shell session"
+              className="min-h-[38px] px-2.5 rounded-lg text-xs text-slate-400 hover:text-rose-300 hover:bg-rose-950/50 inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+              <span>Close</span>
+            </button>
+          )}
         </div>
       </div>
 

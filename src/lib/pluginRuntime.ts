@@ -27,7 +27,12 @@ interface HelmPluginRuntimeApi {
   closePlugin?: () => void;
   openDownloadedFile?: (contentUri: string, mimeType: string) => boolean;
   cancelDownload?: (downloadId: string) => boolean;
+  updateShellNotification?: (title: string, summary: string, preview: string) => void;
+  clearShellNotification?: () => void;
+  consumePendingNavTarget?: () => string;
 }
+
+export type NotificationNavTarget = 'terminal' | 'downloads';
 
 declare global {
   interface Window {
@@ -36,6 +41,7 @@ declare global {
     __helmOpenPluginDrawer?: () => void;
     __helmHandleAndroidBack?: () => void;
     __helmDownloadEvent?: (rawJson: string) => void;
+    __helmHandleNotificationTap?: (target: string) => void;
   }
 }
 
@@ -43,6 +49,7 @@ const snapshotListeners = new Set<(snapshot: SemanticPluginSnapshot) => void>();
 const drawerListeners = new Set<() => void>();
 const backListeners = new Set<() => void>();
 const downloadListeners = new Set<(event: PluginDownloadEvent) => void>();
+const notificationTapListeners = new Set<(target: NotificationNavTarget) => void>();
 
 function ensureGlobalHooksInstalled() {
   if (typeof window === 'undefined') return;
@@ -77,6 +84,14 @@ function ensureGlobalHooksInstalled() {
         downloadListeners.forEach((cb) => cb(parsed));
       } catch {
         // ignore malformed download event
+      }
+    };
+  }
+
+  if (!window.__helmHandleNotificationTap) {
+    window.__helmHandleNotificationTap = (target: string) => {
+      if (target === 'terminal' || target === 'downloads') {
+        notificationTapListeners.forEach((cb) => cb(target));
       }
     };
   }
@@ -170,10 +185,56 @@ export function subscribeNativeBackPress(cb: () => void): () => void {
   };
 }
 
+export function updateNativeShellNotification(
+  title: string,
+  summary: string,
+  preview: string
+): void {
+  try {
+    window.HelmPluginRuntime?.updateShellNotification?.(title, summary, preview);
+  } catch {
+    // ignore outside native Android runtime
+  }
+}
+
+export function clearNativeShellNotification(): void {
+  try {
+    window.HelmPluginRuntime?.clearShellNotification?.();
+  } catch {
+    // ignore outside native Android runtime
+  }
+}
+
+export function consumePendingNotificationTarget(): NotificationNavTarget | null {
+  try {
+    const raw = window.HelmPluginRuntime?.consumePendingNavTarget?.() || '';
+    if (raw === 'terminal' || raw === 'downloads') {
+      return raw;
+    }
+  } catch {
+    // ignore outside native Android runtime
+  }
+  return null;
+}
+
 export function subscribePluginDownloads(cb: (event: PluginDownloadEvent) => void): () => void {
   ensureGlobalHooksInstalled();
   downloadListeners.add(cb);
   return () => {
     downloadListeners.delete(cb);
+  };
+}
+
+export function subscribeNotificationTaps(
+  cb: (target: NotificationNavTarget) => void
+): () => void {
+  ensureGlobalHooksInstalled();
+  notificationTapListeners.add(cb);
+  const pending = consumePendingNotificationTarget();
+  if (pending) {
+    cb(pending);
+  }
+  return () => {
+    notificationTapListeners.delete(cb);
   };
 }

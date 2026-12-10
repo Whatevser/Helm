@@ -40,7 +40,9 @@ import {
 } from './lib/credentialVault';
 import {
   cancelNativeDownload,
+  closeNativePlugin,
   openNativeDownloadedFile,
+  subscribeNotificationTaps,
   subscribePluginDownloads,
 } from './lib/pluginRuntime';
 import {
@@ -97,6 +99,8 @@ export default function App() {
   const [wsNotice, setWsNotice] = useState<WsNoticeState>(null);
   const [downloads, setDownloads] = useState<DownloadItem[]>([]);
   const [downloadsOpen, setDownloadsOpen] = useState(false);
+  const [shellMounted, setShellMounted] = useState(false);
+  const [shellActive, setShellActive] = useState(false);
   const [connectNonce, setConnectNonce] = useState(0);
 
   const sessionRef = useRef<CockpitSocketSession | null>(null);
@@ -192,7 +196,35 @@ export default function App() {
     return unsub;
   }, [showToast]);
 
-  // Keep Android foreground keep-alive service active while connected or downloading
+  // Keep Shell mounted once opened for the current host so background commands stay alive across tabs
+  useEffect(() => {
+    if (activeTab === 'terminal') {
+      setShellMounted(true);
+    }
+  }, [activeTab]);
+
+  useEffect(() => {
+    setShellMounted(false);
+    setShellActive(false);
+  }, [activeHost?.id]);
+
+  // Route Android notification taps (Shell preview -> Shell tab, Downloads -> Downloads sheet)
+  useEffect(() => {
+    return subscribeNotificationTaps((target) => {
+      if (target === 'terminal') {
+        setActivePlugin(null);
+        closeNativePlugin();
+        setMetricsOpen(false);
+        setDownloadsOpen(false);
+        setShellMounted(true);
+        setActiveTab('terminal');
+      } else if (target === 'downloads') {
+        setDownloadsOpen(true);
+      }
+    });
+  }, []);
+
+  // Keep Android foreground keep-alive service active while connected, running a Shell, or downloading
   const hasActiveDownload = useMemo(
     () => downloads.some((d) => d.status === 'started' || d.status === 'progress'),
     [downloads]
@@ -204,9 +236,10 @@ export default function App() {
         (diagnostic.phase === 'connected' ||
           diagnostic.phase === 'opening-socket' ||
           wsNotice?.kind === 'reconnecting')) ||
-      hasActiveDownload;
+      hasActiveDownload ||
+      shellActive;
     setNativeKeepAlive(keepAlive, activeHost?.label || 'Cockpit');
-  }, [activeHost, diagnostic.phase, wsNotice, hasActiveDownload]);
+  }, [activeHost, diagnostic.phase, wsNotice, hasActiveDownload, shellActive]);
 
   useEffect(() => {
     return () => {
@@ -835,19 +868,27 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'terminal' && (
-            <TerminalView
-              host={activeHost}
-              phase={diagnostic.phase}
-              session={sessionRef.current}
-              onReconnect={() => setConnectNonce((n) => n + 1)}
-              onChangeShellUser={(username) => {
-                const next = hosts.map((h) =>
-                  h.id === activeHost.id ? { ...h, shellUser: username } : h
-                );
-                void persistHosts(next);
-              }}
-            />
+          {(shellMounted || activeTab === 'terminal') && (
+            <div className={activeTab === 'terminal' ? '' : 'hidden'}>
+              <TerminalView
+                host={activeHost}
+                phase={diagnostic.phase}
+                session={sessionRef.current}
+                onReconnect={() => setConnectNonce((n) => n + 1)}
+                onChangeShellUser={(username) => {
+                  const next = hosts.map((h) =>
+                    h.id === activeHost.id ? { ...h, shellUser: username } : h
+                  );
+                  void persistHosts(next);
+                }}
+                onShellActiveChange={setShellActive}
+                onCloseShell={() => {
+                  setShellMounted(false);
+                  setShellActive(false);
+                  setActiveTab('overview');
+                }}
+              />
+            </div>
           )}
 
           {activeTab === 'hosts' && (

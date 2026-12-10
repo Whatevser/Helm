@@ -1,8 +1,11 @@
 package dev.helm.cockpit;
 
+import android.content.BroadcastReceiver;
 import android.content.ContentResolver;
 import android.content.ContentValues;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
@@ -27,6 +30,7 @@ import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
 import android.widget.TextView;
 import androidx.activity.OnBackPressedCallback;
+import androidx.core.content.ContextCompat;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
@@ -71,6 +75,8 @@ public class MainActivity extends BridgeActivity {
     private final ExecutorService downloadExecutor = Executors.newCachedThreadPool();
     private final ConcurrentHashMap<String, PendingBlobTransfer> pendingBlobTransfers = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, AtomicBoolean> activeDownloadCancels = new ConcurrentHashMap<>();
+    private volatile String pendingNavTarget = null;
+    private BroadcastReceiver downloadCancelReceiver;
 
     private static final Pattern CD_FILENAME_STAR = Pattern.compile(
             "filename\\*\\s*=\\s*(?:UTF-8''|utf-8''|)([^;\\r\\n]+)",
@@ -195,14 +201,31 @@ public class MainActivity extends BridgeActivity {
             long speedBps,
             String error
     ) {
+        String safeId = (id != null && !id.isEmpty()) ? id : UUID.randomUUID().toString();
+        String safeName = filename != null ? filename : "download";
+        long safeBytes = Math.max(bytesReceived, 0L);
+
+        HelmNotificationHelper.notifyDownloadEvent(
+                MainActivity.this,
+                safeId,
+                status,
+                safeName,
+                mimeType,
+                contentUri,
+                safeBytes,
+                totalBytes,
+                speedBps,
+                error
+        );
+
         try {
             JSONObject obj = new JSONObject();
-            obj.put("id", id != null && !id.isEmpty() ? id : UUID.randomUUID().toString());
+            obj.put("id", safeId);
             obj.put("status", status);
-            obj.put("filename", filename != null ? filename : "download");
+            obj.put("filename", safeName);
             if (mimeType != null && !mimeType.isEmpty()) obj.put("mimeType", mimeType);
             if (contentUri != null && !contentUri.isEmpty()) obj.put("contentUri", contentUri);
-            obj.put("bytesReceived", Math.max(bytesReceived, 0L));
+            obj.put("bytesReceived", safeBytes);
             obj.put("totalBytes", totalBytes);
             if (speedBps >= 0) obj.put("speedBps", speedBps);
             if (error != null && !error.isEmpty()) obj.put("error", error);
@@ -210,6 +233,60 @@ public class MainActivity extends BridgeActivity {
             notifyMainWebView("window.__helmDownloadEvent && window.__helmDownloadEvent(" + quoted + ");");
         } catch (Exception ignored) {
         }
+    }
+
+    private boolean cancelDownloadInternal(String downloadId) {
+        if (downloadId == null || downloadId.trim().isEmpty()) return false;
+        AtomicBoolean flag = activeDownloadCancels.get(downloadId);
+        if (flag != null) {
+            flag.set(true);
+            return true;
+        }
+        PendingBlobTransfer blob = pendingBlobTransfers.remove(downloadId);
+        if (blob != null) {
+            blob.cancelled = true;
+            abortDownloadSink(blob, "cancelled", null);
+            return true;
+        }
+        HelmNotificationHelper.notifyDownloadEvent(
+                MainActivity.this,
+                downloadId,
+                "cancelled",
+                "",
+                "",
+                "",
+                0L,
+                -1L,
+                0L,
+                null
+        );
+        return false;
+    }
+
+    private void dispatchNavIntent(Intent intent) {
+        if (intent == null) return;
+        String target = intent.getStringExtra(HelmNotificationHelper.EXTRA_NAV_TARGET);
+        if (target == null || target.trim().isEmpty()) return;
+        final String cleanTarget = target.trim();
+        pendingNavTarget = cleanTarget;
+        runOnUiThread(() -> {
+            if (HelmNotificationHelper.NAV_TARGET_TERMINAL.equals(cleanTarget) && pluginActive) {
+                pluginActive = false;
+                webViewModeActive = false;
+                overlayOpen = false;
+                if (pluginWebView != null) {
+                    pluginWebView.loadUrl("about:blank");
+                }
+                syncPluginLayerVisibility();
+            } else if (HelmNotificationHelper.NAV_TARGET_DOWNLOADS.equals(cleanTarget) && pluginActive) {
+                overlayOpen = true;
+                syncPluginLayerVisibility();
+            }
+            notifyMainWebView(
+                    "window.__helmHandleNotificationTap && window.__helmHandleNotificationTap("
+                            + JSONObject.quote(cleanTarget) + ");"
+            );
+        });
     }
 
     private String sanitizeDownloadFilename(String rawName, String fallbackMime) {
@@ -701,19 +778,24 @@ public class MainActivity extends BridgeActivity {
 
         @JavascriptInterface
         public boolean cancelDownload(String downloadId) {
-            if (downloadId == null || downloadId.trim().isEmpty()) return false;
-            AtomicBoolean flag = activeDownloadCancels.get(downloadId);
-            if (flag != null) {
-                flag.set(true);
-                return true;
-            }
-            PendingBlobTransfer blob = pendingBlobTransfers.remove(downloadId);
-            if (blob != null) {
-                blob.cancelled = true;
-                abortDownloadSink(blob, "cancelled", null);
-                return true;
-            }
-            return false;
+            return cancelDownloadInternal(downloadId);
+        }
+
+        @JavascriptInterface
+        public void updateShellNotification(String title, String summary, String preview) {
+            HelmNotificationHelper.updateShellNotification(MainActivity.this, title, summary, preview);
+        }
+
+        @JavascriptInterface
+        public void clearShellNotification() {
+            HelmNotificationHelper.clearShellNotification(MainActivity.this);
+        }
+
+        @JavascriptInterface
+        public String consumePendingNavTarget() {
+            String target = pendingNavTarget;
+            pendingNavTarget = null;
+            return target != null ? target : "";
         }
     }
 
@@ -1010,10 +1092,49 @@ public class MainActivity extends BridgeActivity {
                 }
             }
         });
+
+        HelmNotificationHelper.ensureChannels(this);
+        HelmNotificationHelper.requestPermissionIfNeeded(this);
+
+        downloadCancelReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                if (intent != null && HelmNotificationHelper.ACTION_CANCEL_DOWNLOAD.equals(intent.getAction())) {
+                    String downloadId = intent.getStringExtra(HelmNotificationHelper.EXTRA_DOWNLOAD_ID);
+                    cancelDownloadInternal(downloadId);
+                }
+            }
+        };
+        try {
+            ContextCompat.registerReceiver(
+                    this,
+                    downloadCancelReceiver,
+                    new IntentFilter(HelmNotificationHelper.ACTION_CANCEL_DOWNLOAD),
+                    ContextCompat.RECEIVER_NOT_EXPORTED
+            );
+        } catch (Exception ignored) {
+        }
+
+        dispatchNavIntent(getIntent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        dispatchNavIntent(intent);
     }
 
     @Override
     public void onDestroy() {
+        if (downloadCancelReceiver != null) {
+            try {
+                unregisterReceiver(downloadCancelReceiver);
+            } catch (Exception ignored) {
+            }
+            downloadCancelReceiver = null;
+        }
+        HelmNotificationHelper.clearAllActiveOnDestroy(this);
         HelmKeepAliveService.stop(this);
         downloadExecutor.shutdownNow();
         for (AtomicBoolean flag : activeDownloadCancels.values()) {
