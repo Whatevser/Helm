@@ -35,37 +35,65 @@
     return 'download-' + Date.now() + '.' + ext;
   }
 
-  function streamBase64ToNative(base64, filename, mimeType) {
+  function estimateBase64Bytes(b64) {
+    if (!b64) return 0;
+    var len = b64.length;
+    var pad = 0;
+    if (len >= 2 && b64.charAt(len - 1) === '=') pad++;
+    if (len >= 2 && b64.charAt(len - 2) === '=') pad++;
+    return Math.max(0, Math.floor((len * 3) / 4) - pad);
+  }
+
+  function streamBase64ToNative(base64, filename, mimeType, totalBytesHint) {
     if (!hasNativeDownloader()) return false;
     var safeName = sanitizeFilename(filename, mimeType);
     var safeMime = mimeType || 'application/octet-stream';
-    var transferId = window.HelmDownloader.beginBlobDownload(safeName, safeMime);
+    var totalBytes =
+      typeof totalBytesHint === 'number' && totalBytesHint > 0
+        ? Math.round(totalBytesHint)
+        : estimateBase64Bytes(base64);
+
+    var transferId =
+      typeof window.HelmDownloader.beginBlobDownloadWithSize === 'function'
+        ? window.HelmDownloader.beginBlobDownloadWithSize(safeName, safeMime, totalBytes)
+        : window.HelmDownloader.beginBlobDownload(safeName, safeMime);
     if (!transferId) return false;
 
-    try {
-      for (var i = 0; i < base64.length; i += CHUNK_CHARS) {
+    var offset = 0;
+    function pumpNext() {
+      try {
+        if (offset >= base64.length) {
+          window.HelmDownloader.finishBlobDownload(transferId);
+          return;
+        }
         var ok = window.HelmDownloader.appendBlobChunk(
           transferId,
-          base64.slice(i, i + CHUNK_CHARS)
+          base64.slice(offset, offset + CHUNK_CHARS)
         );
         if (!ok) {
           if (typeof window.HelmDownloader.abortBlobDownload === 'function') {
-            window.HelmDownloader.abortBlobDownload(transferId, 'Write failed');
+            window.HelmDownloader.abortBlobDownload(transferId, 'Download cancelled or write failed');
           }
-          return false;
+          return;
+        }
+        offset += CHUNK_CHARS;
+        if (offset < base64.length) {
+          window.setTimeout(pumpNext, 0);
+        } else {
+          window.HelmDownloader.finishBlobDownload(transferId);
+        }
+      } catch (err) {
+        if (typeof window.HelmDownloader.abortBlobDownload === 'function') {
+          window.HelmDownloader.abortBlobDownload(
+            transferId,
+            err && err.message ? err.message : 'Download stream error'
+          );
         }
       }
-      window.HelmDownloader.finishBlobDownload(transferId);
-      return true;
-    } catch (err) {
-      if (typeof window.HelmDownloader.abortBlobDownload === 'function') {
-        window.HelmDownloader.abortBlobDownload(
-          transferId,
-          err && err.message ? err.message : 'Download stream error'
-        );
-      }
-      return false;
     }
+
+    pumpNext();
+    return true;
   }
 
   function handleDataUrl(dataUrl, filename, mimeHint) {
@@ -76,7 +104,7 @@
     var mimeType = mimeHint || (meta.split(';')[0] || 'application/octet-stream');
     var isBase64 = /;base64/i.test(meta);
     var base64 = isBase64 ? payload.replace(/\s+/g, '') : btoa(unescape(encodeURIComponent(decodeURIComponent(payload))));
-    return streamBase64ToNative(base64, filename, mimeType);
+    return streamBase64ToNative(base64, filename, mimeType, estimateBase64Bytes(base64));
   }
 
   function fetchBlobAndSend(blobUrl, filename, mimeHint) {
@@ -89,7 +117,11 @@
       .then(function (res) {
         var mimeType = mimeHint || res.headers.get('content-type') || '';
         return res.blob().then(function (blob) {
-          return { blob: blob, mimeType: mimeType || blob.type || 'application/octet-stream' };
+          return {
+            blob: blob,
+            size: typeof blob.size === 'number' ? blob.size : -1,
+            mimeType: mimeType || blob.type || 'application/octet-stream',
+          };
         });
       })
       .then(function (item) {
@@ -102,7 +134,7 @@
               reject(new Error('Failed to encode blob'));
               return;
             }
-            streamBase64ToNative(resStr.slice(commaIdx + 1), filename, item.mimeType);
+            streamBase64ToNative(resStr.slice(commaIdx + 1), filename, item.mimeType, item.size);
             resolve();
           };
           reader.onerror = function () {

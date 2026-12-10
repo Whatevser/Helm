@@ -25,6 +25,8 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import javax.net.ssl.SNIHostName;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLParameters;
@@ -1009,20 +1011,83 @@ public class CockpitLoopbackProxy {
             return;
         }
 
-        // Disable timeouts for persistent bidirectional WebSocket tunnel
+        // Disable read timeouts and enable OS-level TCP keepalive for persistent WebSocket tunnels
         client.setSoTimeout(0);
         upstream.setSoTimeout(0);
+        try {
+            client.setKeepAlive(true);
+            client.setTcpNoDelay(true);
+        } catch (Exception ignored) {
+        }
+        try {
+            upstream.setKeepAlive(true);
+            upstream.setTcpNoDelay(true);
+        } catch (Exception ignored) {
+        }
 
+        final Object upWriteLock = new Object();
+        final AtomicBoolean tunnelAlive = new AtomicBoolean(true);
+        final AtomicLong lastUpWriteMs = new AtomicLong(System.currentTimeMillis());
+
+        // Frame-aware client -> upstream pump so native RFC 6455 pings only ever inject cleanly between frames
         Thread pumpClientToUpstream = new Thread(() -> {
-            byte[] buf = new byte[16384];
+            byte[] headerBuf = new byte[14];
+            byte[] payloadBuf = new byte[16384];
             try {
-                int n;
-                while ((n = clientIn.read(buf)) != -1) {
-                    upOut.write(buf, 0, n);
-                    upOut.flush();
+                while (tunnelAlive.get()) {
+                    int b0 = clientIn.read();
+                    if (b0 == -1) break;
+                    int b1 = clientIn.read();
+                    if (b1 == -1) break;
+
+                    boolean masked = (b1 & 0x80) != 0;
+                    int len7 = b1 & 0x7F;
+                    int hdrLen = 2;
+                    headerBuf[0] = (byte) b0;
+                    headerBuf[1] = (byte) b1;
+
+                    long payloadLen;
+                    if (len7 < 126) {
+                        payloadLen = len7;
+                    } else if (len7 == 126) {
+                        if (!readExactBytes(clientIn, headerBuf, 2, 2)) break;
+                        hdrLen += 2;
+                        payloadLen = ((headerBuf[2] & 0xFF) << 8) | (headerBuf[3] & 0xFF);
+                    } else {
+                        if (!readExactBytes(clientIn, headerBuf, 2, 8)) break;
+                        hdrLen += 8;
+                        payloadLen = 0L;
+                        for (int i = 0; i < 8; i++) {
+                            payloadLen = (payloadLen << 8) | (headerBuf[2 + i] & 0xFFL);
+                        }
+                    }
+
+                    if (masked) {
+                        if (!readExactBytes(clientIn, headerBuf, hdrLen, 4)) break;
+                        hdrLen += 4;
+                    }
+
+                    synchronized (upWriteLock) {
+                        upOut.write(headerBuf, 0, hdrLen);
+                        long remaining = payloadLen;
+                        while (remaining > 0) {
+                            int chunk = (int) Math.min(payloadBuf.length, remaining);
+                            int n = clientIn.read(payloadBuf, 0, chunk);
+                            if (n == -1) {
+                                remaining = -1;
+                                break;
+                            }
+                            upOut.write(payloadBuf, 0, n);
+                            remaining -= n;
+                        }
+                        if (remaining < 0) break;
+                        upOut.flush();
+                        lastUpWriteMs.set(System.currentTimeMillis());
+                    }
                 }
             } catch (IOException ignored) {
             } finally {
+                tunnelAlive.set(false);
                 try {
                     upstream.shutdownOutput();
                 } catch (Exception ignored) {
@@ -1031,6 +1096,44 @@ public class CockpitLoopbackProxy {
         });
         pumpClientToUpstream.setDaemon(true);
         pumpClientToUpstream.start();
+
+        // Native RFC 6455 Ping heartbeat (independent of Chromium WebView JS suspension in background)
+        Thread nativePingThread = new Thread(() -> {
+            SecureRandom rng = new SecureRandom();
+            byte[] mask = new byte[4];
+            byte[] pingFrame = new byte[6];
+            pingFrame[0] = (byte) 0x89; // FIN=1, opcode=0x9 (Ping)
+            pingFrame[1] = (byte) 0x80; // MASK=1, payloadLen=0
+            while (tunnelAlive.get()) {
+                try {
+                    Thread.sleep(15000);
+                } catch (InterruptedException e) {
+                    break;
+                }
+                if (!tunnelAlive.get()) break;
+                long idleMs = System.currentTimeMillis() - lastUpWriteMs.get();
+                if (idleMs < 14000) continue;
+                try {
+                    rng.nextBytes(mask);
+                    System.arraycopy(mask, 0, pingFrame, 2, 4);
+                    synchronized (upWriteLock) {
+                        if (!tunnelAlive.get()) break;
+                        upOut.write(pingFrame);
+                        upOut.flush();
+                        lastUpWriteMs.set(System.currentTimeMillis());
+                    }
+                } catch (IOException e) {
+                    tunnelAlive.set(false);
+                    try {
+                        upstream.close();
+                    } catch (Exception ignored) {
+                    }
+                    break;
+                }
+            }
+        });
+        nativePingThread.setDaemon(true);
+        nativePingThread.start();
 
         byte[] buf = new byte[16384];
         try {
@@ -1041,6 +1144,8 @@ public class CockpitLoopbackProxy {
             }
         } catch (IOException ignored) {
         } finally {
+            tunnelAlive.set(false);
+            nativePingThread.interrupt();
             try {
                 client.shutdownOutput();
             } catch (Exception ignored) {
@@ -1051,6 +1156,16 @@ public class CockpitLoopbackProxy {
             pumpClientToUpstream.join(1000);
         } catch (InterruptedException ignored) {
         }
+    }
+
+    private boolean readExactBytes(InputStream in, byte[] dest, int offset, int count) throws IOException {
+        int readTotal = 0;
+        while (readTotal < count) {
+            int n = in.read(dest, offset + readTotal, count - readTotal);
+            if (n == -1) return false;
+            readTotal += n;
+        }
+        return true;
     }
 
     private byte[] readRequestBody(BufferedInputStream in, Map<String, String> headers) throws IOException {

@@ -5,11 +5,14 @@ import {
 } from '../types/semanticPlugin';
 
 export interface PluginDownloadEvent {
-  status: 'started' | 'completed' | 'error';
+  id: string;
+  status: 'started' | 'progress' | 'completed' | 'error' | 'cancelled';
   filename: string;
   mimeType?: string;
   contentUri?: string;
-  sizeBytes?: number;
+  bytesReceived: number;
+  totalBytes: number;
+  speedBps?: number;
   error?: string;
 }
 
@@ -23,6 +26,7 @@ interface HelmPluginRuntimeApi {
   reloadPlugin?: () => void;
   closePlugin?: () => void;
   openDownloadedFile?: (contentUri: string, mimeType: string) => boolean;
+  cancelDownload?: (downloadId: string) => boolean;
 }
 
 declare global {
@@ -133,6 +137,11 @@ export function closeNativePlugin(): void {
 export function openNativeDownloadedFile(contentUri: string, mimeType?: string): boolean {
   if (!contentUri) return false;
   return Boolean(window.HelmPluginRuntime?.openDownloadedFile?.(contentUri, mimeType || '*/*'));
+}
+
+export function cancelNativeDownload(downloadId: string): boolean {
+  if (!downloadId) return false;
+  return Boolean(window.HelmPluginRuntime?.cancelDownload?.(downloadId));
 }
 
 export function subscribePluginSnapshots(

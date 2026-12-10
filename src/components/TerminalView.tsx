@@ -1,13 +1,23 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { CornerDownLeft, RefreshCw, Terminal as TerminalIcon, Trash2 } from 'lucide-react';
+import {
+  Check,
+  ChevronDown,
+  CornerDownLeft,
+  RefreshCw,
+  Terminal as TerminalIcon,
+  Trash2,
+  User,
+} from 'lucide-react';
 import { CockpitSocketSession, PtyHandle } from '../lib/cockpitClient';
 import { ConnectionPhase, HostConnection } from '../types/cockpit';
+import { BottomSheet } from './BottomSheet';
 
 interface TerminalViewProps {
   host: HostConnection;
   phase: ConnectionPhase;
   session: CockpitSocketSession | null;
   onReconnect: () => void;
+  onChangeShellUser?: (username: string) => void;
 }
 
 const ACCESSORY_KEYS: Array<{ label: string; send: string }> = [
@@ -37,12 +47,18 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
   phase,
   session,
   onReconnect,
+  onChangeShellUser,
 }) => {
   const [buffer, setBuffer] = useState('');
   const [lineInput, setLineInput] = useState('');
   const [ptyState, setPtyState] = useState<'idle' | 'open' | 'closed'>('idle');
   const [activeShellUser, setActiveShellUser] = useState<string>('');
+  const [activeShellUid, setActiveShellUid] = useState<number | null>(null);
   const [droppedFromRoot, setDroppedFromRoot] = useState(false);
+  const [availableUsers, setAvailableUsers] = useState<
+    Array<{ username: string; uid: number; shell: string }>
+  >([]);
+  const [userPickerOpen, setUserPickerOpen] = useState(false);
   const [restartNonce, setRestartNonce] = useState(0);
 
   const ptyRef = useRef<PtyHandle | null>(null);
@@ -53,27 +69,42 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
     if (phase !== 'connected' || !session || !session.isOpen()) {
       setPtyState('idle');
       setActiveShellUser('');
+      setActiveShellUid(null);
       setDroppedFromRoot(false);
+      setAvailableUsers([]);
       return;
     }
 
     let cancelled = false;
     setBuffer('');
 
+    const loginHint = host.username && host.username !== 'root' ? host.username : undefined;
+
     session
-      .resolveShellUser(host.shellUser)
+      .resolveShellUser(host.shellUser, loginHint)
       .then((info) => {
         if (!cancelled) {
           setActiveShellUser(info.user);
+          setActiveShellUid(info.uid);
           setDroppedFromRoot(info.droppedFromRoot);
         }
       })
       .catch(() => {
         if (!cancelled) {
-          setActiveShellUser(host.shellUser || (host.username !== 'root' ? host.username : 'user'));
+          setActiveShellUser(host.shellUser || loginHint || 'user');
+          setActiveShellUid(null);
           setDroppedFromRoot(false);
         }
       });
+
+    session
+      .listNonRootUsers()
+      .then((list) => {
+        if (!cancelled) {
+          setAvailableUsers(list);
+        }
+      })
+      .catch(() => {});
 
     const handle = session.openShell(
       90,
@@ -94,7 +125,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
           );
         },
       },
-      { preferredUser: host.shellUser }
+      { preferredUser: host.shellUser, loginHint }
     );
 
     if (handle) {
@@ -158,20 +189,34 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
 
   const displayUser =
     activeShellUser || host.shellUser || (host.username !== 'root' ? host.username : 'user');
+  const canSwitchUser = droppedFromRoot && availableUsers.length > 0 && Boolean(onChangeShellUser);
 
   return (
     <div className="flex flex-col h-[calc(100dvh-152px)] lg:h-[calc(100dvh-108px)] rounded-2xl bg-[#0B0F14] border border-[#1E293B] overflow-hidden">
       {/* Terminal Header */}
       <div className="px-4 py-2.5 border-b border-[#1E293B] bg-[#0E131B] flex items-center justify-between gap-3 shrink-0">
         <div className="min-w-0">
-          <div className="text-xs font-mono font-medium text-slate-200 truncate">
-            {displayUser}@{host.hostname}:{host.port}
-          </div>
-          <div className="text-[11px] font-mono text-slate-400 truncate">
+          {canSwitchUser ? (
+            <button
+              type="button"
+              onClick={() => setUserPickerOpen(true)}
+              className="inline-flex items-center gap-1.5 text-xs font-mono font-medium text-slate-200 hover:text-white truncate max-w-full cursor-pointer"
+            >
+              <span className="truncate">
+                {displayUser}@{host.hostname}:{host.port}
+              </span>
+              <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+            </button>
+          ) : (
+            <div className="text-xs font-mono font-medium text-slate-200 truncate">
+              {displayUser}@{host.hostname}:{host.port}
+            </div>
+          )}
+          <div className="text-[11px] font-mono tabular-nums text-slate-400 truncate">
             {ptyState === 'open'
-              ? droppedFromRoot
-                ? 'Non-root user shell · use sudo if needed'
-                : 'User shell active'
+              ? activeShellUid !== null
+                ? `uid=${activeShellUid} · non-root shell${droppedFromRoot ? ' · tap user to switch' : ''}`
+                : 'Non-root shell active'
               : 'PTY closed'}
           </div>
         </div>
@@ -247,6 +292,45 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
           <CornerDownLeft className="w-4 h-4" />
         </button>
       </form>
+
+      <BottomSheet
+        open={userPickerOpen}
+        onClose={() => setUserPickerOpen(false)}
+        title="Shell User"
+        subtitle="Choose which non-root Linux account opens in Shell"
+      >
+        <div className="space-y-1.5">
+          {availableUsers.map((u) => {
+            const selected = u.username === displayUser;
+            return (
+              <button
+                key={u.username}
+                type="button"
+                onClick={() => {
+                  onChangeShellUser?.(u.username);
+                  setUserPickerOpen(false);
+                }}
+                className={`w-full min-h-[52px] px-3.5 py-2.5 rounded-xl border flex items-center justify-between gap-3 text-left transition-colors cursor-pointer ${
+                  selected
+                    ? 'bg-blue-950/40 border-blue-500/60 text-white'
+                    : 'bg-[#0B0F14] border-[#1E293B] text-slate-200 hover:bg-[#161F2C]'
+                }`}
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <User className="w-4 h-4 text-slate-400 shrink-0" />
+                  <div className="min-w-0">
+                    <div className="text-sm font-mono font-medium truncate">{u.username}</div>
+                    <div className="text-xs font-mono tabular-nums text-slate-400 truncate">
+                      uid {u.uid} · {u.shell}
+                    </div>
+                  </div>
+                </div>
+                {selected && <Check className="w-4 h-4 text-blue-400 shrink-0" />}
+              </button>
+            );
+          })}
+        </div>
+      </BottomSheet>
     </div>
   );
 };

@@ -68,6 +68,7 @@ jobs:
 
           mkdir -p android/app/src/main/java/dev/helm/cockpit android/app/src/main/assets
           cp android-native/CockpitLoopbackProxy.java android/app/src/main/java/dev/helm/cockpit/CockpitLoopbackProxy.java
+          cp android-native/HelmKeepAliveService.java android/app/src/main/java/dev/helm/cockpit/HelmKeepAliveService.java
           cp android-native/MainActivity.java android/app/src/main/java/dev/helm/cockpit/MainActivity.java
           cp android-native/helm-semantic-bridge.js android/app/src/main/assets/helm-semantic-bridge.js
           cp android-native/helm-download-bridge.js android/app/src/main/assets/helm-download-bridge.js
@@ -83,8 +84,29 @@ jobs:
                 "<application",
                 "<application android:usesCleartextTraffic=\"true\" android:networkSecurityConfig=\"@xml/network_security_config\""
               );
-              fs.writeFileSync(manifestPath, manifest);
             }
+            const perms = [
+              "android.permission.FOREGROUND_SERVICE",
+              "android.permission.FOREGROUND_SERVICE_DATA_SYNC",
+              "android.permission.WAKE_LOCK",
+              "android.permission.ACCESS_NETWORK_STATE",
+              "android.permission.ACCESS_WIFI_STATE"
+            ];
+            for (const p of perms) {
+              if (!manifest.includes(p)) {
+                manifest = manifest.replace(
+                  "<application",
+                  `<uses-permission android:name="${p}" />\n    <application`
+                );
+              }
+            }
+            if (!manifest.includes("HelmKeepAliveService")) {
+              manifest = manifest.replace(
+                "</application>",
+                "    <service android:name=\"dev.helm.cockpit.HelmKeepAliveService\" android:exported=\"false\" android:foregroundServiceType=\"dataSync\" />\n    </application>"
+              );
+            }
+            fs.writeFileSync(manifestPath, manifest);
 
             const gradlePath = "android/app/build.gradle";
             let gradle = fs.readFileSync(gradlePath, "utf8");

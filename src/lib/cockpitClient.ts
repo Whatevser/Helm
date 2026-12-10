@@ -25,6 +25,7 @@ interface HelmAndroidBridgeApi {
   ) => string;
   clearSession?: () => void;
   getLastUpstreamError?: () => string;
+  setKeepAliveActive?: (active: boolean, hostLabel: string) => void;
 }
 
 declare global {
@@ -56,6 +57,11 @@ export function getActiveAndroidBridge(): ActiveAndroidBridge | null {
 export function clearNativeBridgeSession(): void {
   const active = getActiveAndroidBridge();
   active?.api.clearSession?.();
+}
+
+export function setNativeKeepAlive(active: boolean, hostLabel = 'Cockpit'): void {
+  const bridge = getActiveAndroidBridge();
+  bridge?.api.setKeepAliveActive?.(active, hostLabel);
 }
 
 export function encodeBasicAuth(username: string, password: string): string {
@@ -627,13 +633,15 @@ interface DetailedNetSample {
  */
 export class CockpitSocketSession {
   private static readonly PING_INTERVAL_MS = 20000;
-  private static readonly HEARTBEAT_TIMEOUT_MS = 55000;
+  private static readonly PONG_TIMEOUT_MS = 10000;
 
   private ws: WebSocket | null = null;
   private seq = 1;
   private ready = false;
   private manualClose = false;
   private pingTimer: number | null = null;
+  private pongGraceTimer: number | null = null;
+  private lastTickAt = 0;
   private lastMessageAt = 0;
   private channels = new Map<string, ChannelHandler>();
   private readyWaiters: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
@@ -712,7 +720,7 @@ export class CockpitSocketSession {
       };
 
       this.ws.onmessage = (event) => {
-        this.lastMessageAt = Date.now();
+        this.markAlive();
         if (typeof event.data === 'string') {
           dispatchFrame(event.data);
         } else if (event.data instanceof ArrayBuffer) {
@@ -749,25 +757,60 @@ export class CockpitSocketSession {
     });
   }
 
+  private markAlive() {
+    this.lastMessageAt = Date.now();
+    if (this.pongGraceTimer !== null) {
+      window.clearTimeout(this.pongGraceTimer);
+      this.pongGraceTimer = null;
+    }
+  }
+
+  private schedulePongTimeout(timeoutMs: number) {
+    if (this.pongGraceTimer !== null) return;
+    const sentAt = Date.now();
+    this.pongGraceTimer = window.setTimeout(() => {
+      this.pongGraceTimer = null;
+      if (!this.isOpen()) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        return;
+      }
+      if (this.lastMessageAt >= sentAt) return;
+      this.stopKeepalive();
+      try {
+        this.ws?.close(4000, 'Connection timed out (no heartbeat reply)');
+      } catch {
+        // ignore close failure
+      }
+    }, timeoutMs);
+  }
+
   private startKeepalive() {
     this.stopKeepalive();
     this.lastMessageAt = Date.now();
+    this.lastTickAt = Date.now();
     this.pingTimer = window.setInterval(() => {
       if (!this.isOpen()) {
         this.stopKeepalive();
         return;
       }
-      const idleMs = Date.now() - this.lastMessageAt;
-      if (idleMs > CockpitSocketSession.HEARTBEAT_TIMEOUT_MS) {
-        this.stopKeepalive();
-        try {
-          this.ws?.close(4000, 'Connection timed out (no heartbeat)');
-        } catch {
-          // ignore close failure
-        }
+      const now = Date.now();
+      const tickDelta = now - this.lastTickAt;
+      this.lastTickAt = now;
+
+      // Never self-terminate while Android has suspended the WebView in background;
+      // the native loopback proxy maintains RFC 6455 pings while backgrounded.
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
         return;
       }
+
+      // If waking from background sleep, probe freshly instead of killing a healthy socket
+      if (tickDelta > CockpitSocketSession.PING_INTERVAL_MS * 1.8) {
+        this.sendPingNow();
+        return;
+      }
+
       this.sendControl({ command: 'ping' });
+      this.schedulePongTimeout(CockpitSocketSession.PONG_TIMEOUT_MS);
     }, CockpitSocketSession.PING_INTERVAL_MS);
   }
 
@@ -776,11 +819,17 @@ export class CockpitSocketSession {
       window.clearInterval(this.pingTimer);
       this.pingTimer = null;
     }
+    if (this.pongGraceTimer !== null) {
+      window.clearTimeout(this.pongGraceTimer);
+      this.pongGraceTimer = null;
+    }
   }
 
   sendPingNow() {
     if (!this.isOpen()) return;
+    this.lastTickAt = Date.now();
     this.sendControl({ command: 'ping' });
+    this.schedulePongTimeout(8000);
   }
 
   private handleControlFrame(
@@ -902,38 +951,92 @@ export class CockpitSocketSession {
     });
   }
 
-  async resolveShellUser(preferredUser?: string): Promise<{
+  async listNonRootUsers(): Promise<Array<{ username: string; uid: number; shell: string }>> {
+    const script = [
+      'export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"',
+      '(getent passwd 2>/dev/null || cat /etc/passwd 2>/dev/null) | while IFS=: read -r u _ uid _ _ _ sh; do',
+      '  case "$uid" in ""|*[!0-9]*) continue ;; esac',
+      '  if [ "$uid" -eq 0 ]; then continue; fi',
+      '  case "$sh" in *nologin|*false|*/sync|*/halt|*/shutdown) continue ;; esac',
+      '  if [ "$uid" -ge 500 ] && [ "$uid" -lt 65534 ]; then',
+      '    printf "%s\\t%s\\t%s\\n" "$u" "$uid" "${sh:-/bin/sh}"',
+      '  fi',
+      'done',
+    ].join('\n');
+
+    try {
+      const res = await this.spawn(['/bin/sh', '-c', script], { superuser: 'none', timeoutMs: 5000 });
+      const seen = new Set<string>();
+      const out: Array<{ username: string; uid: number; shell: string }> = [];
+      for (const line of res.stdout.split('\n')) {
+        const [username, uidRaw, shell] = line.trim().split('\t');
+        const uid = parseInt(uidRaw || '', 10);
+        if (!username || username === 'root' || Number.isNaN(uid) || uid <= 0 || seen.has(username)) {
+          continue;
+        }
+        seen.add(username);
+        out.push({ username, uid, shell: shell || '/bin/sh' });
+      }
+      return out.sort((a, b) => a.uid - b.uid);
+    } catch {
+      return [];
+    }
+  }
+
+  async resolveShellUser(
+    preferredUser?: string,
+    loginHint?: string
+  ): Promise<{
     user: string;
+    uid: number;
     droppedFromRoot: boolean;
   }> {
     const safePreferred = sanitizePosixUsername(preferredUser);
+    const safeLogin = sanitizePosixUsername(loginHint);
     const script = [
-      'CUR_UID="$(id -u 2>/dev/null || echo 1000)"',
+      'export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"',
+      'CUR_UID="$(id -u 2>/dev/null || echo 0)"',
       'CUR_USER="$(id -un 2>/dev/null || echo user)"',
       'if [ "$CUR_UID" -ne 0 ]; then',
-      '  printf "%s\\t0\\n" "$CUR_USER"',
+      '  printf "%s\\t%s\\t0\\n" "$CUR_USER" "$CUR_UID"',
       '  exit 0',
       'fi',
-      `TARGET='${safePreferred}'`,
-      'if [ -n "$TARGET" ]; then',
-      '  T_UID="$(id -u "$TARGET" 2>/dev/null || echo 0)"',
-      '  if [ "$T_UID" -eq 0 ]; then TARGET=""; fi',
-      'fi',
-      'if [ -z "$TARGET" ]; then',
-      '  TARGET="$(awk -F: \'$3 >= 1000 && $3 < 65534 && $7 !~ /(nologin|false)$/ { print $1; exit }\' /etc/passwd 2>/dev/null)"',
-      'fi',
-      'if [ -n "$TARGET" ]; then',
-      '  printf "%s\\t1\\n" "$TARGET"',
-      'else',
-      '  printf "nobody\\t1\\n"',
-      'fi',
+      'find_entry() {',
+      '  { getent passwd "$1" 2>/dev/null || grep -m1 "^$1:" /etc/passwd 2>/dev/null; } | head -n 1',
+      '}',
+      'pick_target() {',
+      `  for cand in '${safePreferred}' '${safeLogin}'; do`,
+      '    [ -n "$cand" ] || continue',
+      '    entry="$(find_entry "$cand")"',
+      '    [ -n "$entry" ] || continue',
+      '    IFS=: read -r u _ uid _ _ _ _ <<EOF',
+      '$entry',
+      'EOF',
+      '    case "$uid" in ""|*[!0-9]*) continue ;; esac',
+      '    if [ "$uid" -ne 0 ]; then printf "%s\\t%s\\n" "$u" "$uid"; return 0; fi',
+      '  done',
+      '  for min_uid in 1000 500; do',
+      '    found="$({ getent passwd 2>/dev/null || cat /etc/passwd 2>/dev/null; } | while IFS=: read -r u _ uid _ _ _ sh; do',
+      '      case "$uid" in ""|*[!0-9]*) continue ;; esac',
+      '      [ "$uid" -ge "$min_uid" ] && [ "$uid" -lt 65534 ] || continue',
+      '      case "$sh" in *nologin|*false|*/sync|*/halt|*/shutdown) continue ;; esac',
+      '      printf "%s\\t%s\\n" "$u" "$uid"; break',
+      '    done)"',
+      '    if [ -n "$found" ]; then printf "%s\\n" "$found"; return 0; fi',
+      '  done',
+      '  printf "nobody\\t65534\\n"',
+      '}',
+      'PICKED="$(pick_target)"',
+      'printf "%s\\t1\\n" "$PICKED"',
     ].join('\n');
 
     const res = await this.spawn(['/bin/sh', '-c', script], { superuser: 'none', timeoutMs: 5000 });
     const line = res.stdout.trim().split('\n')[0] || '';
-    const [user, dropped] = line.split('\t');
+    const [user, uidRaw, dropped] = line.split('\t');
+    const uid = parseInt(uidRaw || '', 10);
     return {
-      user: user?.trim() || safePreferred || 'user',
+      user: user?.trim() || safePreferred || safeLogin || 'user',
+      uid: Number.isNaN(uid) ? 1000 : uid,
       droppedFromRoot: dropped?.trim() === '1',
     };
   }
@@ -942,11 +1045,12 @@ export class CockpitSocketSession {
     cols: number,
     rows: number,
     callbacks: { onData: (chunk: string) => void; onClose: (problem?: string) => void },
-    opts?: { preferredUser?: string }
+    opts?: { preferredUser?: string; loginHint?: string }
   ): PtyHandle | null {
     if (!this.isOpen()) return null;
     const channel = `helm-pty-${this.seq++}`;
     const safePreferred = sanitizePosixUsername(opts?.preferredUser);
+    const safeLogin = sanitizePosixUsername(opts?.loginHint);
 
     this.channels.set(channel, {
       onData: callbacks.onData,
@@ -954,28 +1058,80 @@ export class CockpitSocketSession {
     });
 
     const bootstrap = [
-      'if [ "$(id -u)" -ne 0 ]; then',
-      '  exec "${SHELL:-/bin/bash}" -l',
+      'export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"',
+      'CUR_UID="$(id -u 2>/dev/null || echo 0)"',
+      'if [ "$CUR_UID" -ne 0 ]; then',
+      '  SH_BIN="${SHELL:-/bin/bash}"',
+      '  [ -x "$SH_BIN" ] || SH_BIN="/bin/bash"',
+      '  [ -x "$SH_BIN" ] || SH_BIN="/bin/sh"',
+      '  cd "${HOME:-/}" 2>/dev/null || true',
+      '  exec "$SH_BIN" -l',
       'fi',
-      `TARGET='${safePreferred}'`,
-      'if [ -n "$TARGET" ]; then',
-      '  T_UID="$(id -u "$TARGET" 2>/dev/null || echo 0)"',
-      '  if [ "$T_UID" -eq 0 ]; then TARGET=""; fi',
+      'find_entry() {',
+      '  { getent passwd "$1" 2>/dev/null || grep -m1 "^$1:" /etc/passwd 2>/dev/null; } | head -n 1',
+      '}',
+      'ENTRY=""',
+      `for cand in '${safePreferred}' '${safeLogin}'; do`,
+      '  [ -n "$cand" ] || continue',
+      '  e="$(find_entry "$cand")"',
+      '  [ -n "$e" ] || continue',
+      '  IFS=: read -r _u _p _uid _gid _g _h _s <<EOF',
+      '$e',
+      'EOF',
+      '  case "$_uid" in ""|*[!0-9]*) continue ;; esac',
+      '  if [ "$_uid" -ne 0 ]; then ENTRY="$e"; break; fi',
+      'done',
+      'if [ -z "$ENTRY" ]; then',
+      '  for min_uid in 1000 500; do',
+      '    ENTRY="$({ getent passwd 2>/dev/null || cat /etc/passwd 2>/dev/null; } | while IFS=: read -r u p uid gid gecos home sh; do',
+      '      case "$uid" in ""|*[!0-9]*) continue ;; esac',
+      '      [ "$uid" -ge "$min_uid" ] && [ "$uid" -lt 65534 ] || continue',
+      '      case "$sh" in *nologin|*false|*/sync|*/halt|*/shutdown) continue ;; esac',
+      '      printf "%s:%s:%s:%s:%s:%s:%s\\n" "$u" "$p" "$uid" "$gid" "$gecos" "$home" "$sh"; break',
+      '    done)"',
+      '    [ -n "$ENTRY" ] && break',
+      '  done',
       'fi',
-      'if [ -z "$TARGET" ]; then',
-      '  TARGET="$(awk -F: \'$3 >= 1000 && $3 < 65534 && $7 !~ /(nologin|false)$/ { print $1; exit }\' /etc/passwd 2>/dev/null)"',
+      'if [ -z "$ENTRY" ]; then',
+      '  ENTRY="$(find_entry nobody)"',
       'fi',
-      'if [ -n "$TARGET" ]; then',
-      '  if command -v su >/dev/null 2>&1; then',
-      '    exec su - "$TARGET"',
-      '  elif command -v runuser >/dev/null 2>&1; then',
-      '    exec runuser -l "$TARGET"',
+      'if [ -z "$ENTRY" ]; then',
+      '  ENTRY="nobody:x:65534:65534:nobody:/:/bin/sh"',
+      'fi',
+      'IFS=: read -r TARGET _ T_UID T_GID _ T_HOME T_SHELL <<EOF',
+      '$ENTRY',
+      'EOF',
+      'case "$T_UID" in ""|0|*[!0-9]*) printf "\\n[Helm] Refused to open root shell: no non-root user available.\\n"; exit 1 ;; esac',
+      '[ -n "$T_HOME" ] && [ -d "$T_HOME" ] || T_HOME="/"',
+      'case "$T_SHELL" in ""|*nologin|*false) T_SHELL="/bin/bash" ;; esac',
+      '[ -x "$T_SHELL" ] || T_SHELL="/bin/bash"',
+      '[ -x "$T_SHELL" ] || T_SHELL="/bin/sh"',
+      'SETPRIV_BIN="$(command -v setpriv 2>/dev/null || true)"',
+      'if [ -n "$SETPRIV_BIN" ]; then',
+      '  if "$SETPRIV_BIN" --reuid="$T_UID" --regid="$T_GID" --init-groups true 2>/dev/null; then',
+      '    exec env -i HOME="$T_HOME" USER="$TARGET" LOGNAME="$TARGET" SHELL="$T_SHELL" TERM="xterm-256color" LANG="C.UTF-8" PATH="/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin" "$SETPRIV_BIN" --reuid="$T_UID" --regid="$T_GID" --init-groups -- /bin/sh -c \'cd "$1" 2>/dev/null || cd /; exec "$2" -l\' _ "$T_HOME" "$T_SHELL"',
+      '  elif "$SETPRIV_BIN" --reuid="$T_UID" --regid="$T_GID" --clear-groups true 2>/dev/null; then',
+      '    exec env -i HOME="$T_HOME" USER="$TARGET" LOGNAME="$TARGET" SHELL="$T_SHELL" TERM="xterm-256color" LANG="C.UTF-8" PATH="/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin" "$SETPRIV_BIN" --reuid="$T_UID" --regid="$T_GID" --clear-groups -- /bin/sh -c \'cd "$1" 2>/dev/null || cd /; exec "$2" -l\' _ "$T_HOME" "$T_SHELL"',
       '  fi',
       'fi',
-      'if id -u nobody >/dev/null 2>&1 && command -v su >/dev/null 2>&1; then',
-      '  exec su -s /bin/sh nobody',
+      'CHROOT_BIN="$(command -v chroot 2>/dev/null || true)"',
+      'if [ -n "$CHROOT_BIN" ] && "$CHROOT_BIN" --userspec="$T_UID:$T_GID" / /bin/true 2>/dev/null; then',
+      '  exec env -i HOME="$T_HOME" USER="$TARGET" LOGNAME="$TARGET" SHELL="$T_SHELL" TERM="xterm-256color" LANG="C.UTF-8" PATH="/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin" "$CHROOT_BIN" --userspec="$T_UID:$T_GID" / /bin/sh -c \'cd "$1" 2>/dev/null || cd /; exec "$2" -l\' _ "$T_HOME" "$T_SHELL"',
       'fi',
-      'exec /bin/bash -i',
+      'if command -v runuser >/dev/null 2>&1; then',
+      '  exec runuser -u "$TARGET" -- "$T_SHELL" -l',
+      'fi',
+      'if command -v su >/dev/null 2>&1; then',
+      '  exec su - "$TARGET" -s "$T_SHELL"',
+      'fi',
+      'if command -v sudo >/dev/null 2>&1; then',
+      '  exec sudo -n -H -u "$TARGET" "$T_SHELL" -l',
+      'fi',
+      'if command -v python3 >/dev/null 2>&1; then',
+      '  exec python3 -c "import os,sys; os.setgid(int(sys.argv[1])); os.setuid(int(sys.argv[2])); os.environ.update(HOME=sys.argv[3],USER=sys.argv[4],LOGNAME=sys.argv[4],SHELL=sys.argv[5],TERM=\'xterm-256color\'); os.chdir(sys.argv[3]); os.execv(sys.argv[5],[sys.argv[5],\'-l\'])" "$T_GID" "$T_UID" "$T_HOME" "$TARGET" "$T_SHELL"',
+      'fi',
+      'printf "\\n[Helm] Refused to open root shell: unable to drop privileges to %s (uid=%s).\\n" "$TARGET" "$T_UID"',
+      'exit 1',
     ].join('\n');
 
     this.sendControl({

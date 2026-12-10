@@ -34,6 +34,7 @@ import {
   SemanticPluginAction,
   SemanticPluginSnapshot,
 } from '../types/semanticPlugin';
+import { DownloadItem, DownloadsTriggerButton } from './DownloadsSheet';
 import { PluginQuickDrawer } from './PluginQuickDrawer';
 import { SemanticPluginRenderer } from './SemanticPluginRenderer';
 
@@ -43,6 +44,9 @@ interface PluginsViewProps {
   plugins: DiscoveredPlugin[];
   activePlugin: DiscoveredPlugin | null;
   loadingManifests: boolean;
+  downloads: DownloadItem[];
+  downloadsOpen: boolean;
+  onOpenDownloads: () => void;
   onSelectPlugin: (plugin: DiscoveredPlugin | null) => void;
   onTogglePin: (pluginId: string) => void;
   onToggleWebView: (pluginId: string) => void;
@@ -57,6 +61,9 @@ export const PluginsView: React.FC<PluginsViewProps> = ({
   plugins,
   activePlugin,
   loadingManifests,
+  downloads,
+  downloadsOpen,
+  onOpenDownloads,
   onSelectPlugin,
   onTogglePin,
   onToggleWebView,
@@ -155,11 +162,11 @@ export const PluginsView: React.FC<PluginsViewProps> = ({
     };
   }, [activePlugin, nativeRuntime, measureHeaderBottom]);
 
-  // Keep Android WebView overlay Z-order synced when drawer opens/closes in WebView fallback mode
+  // Keep Android WebView overlay Z-order synced when drawer or downloads sheet opens/closes in WebView mode
   useEffect(() => {
     if (!nativeRuntime || !activePlugin) return;
-    setNativePluginOverlayVisible(drawerOpen);
-  }, [drawerOpen, nativeRuntime, activePlugin]);
+    setNativePluginOverlayVisible(drawerOpen || downloadsOpen);
+  }, [drawerOpen, downloadsOpen, nativeRuntime, activePlugin]);
 
   const handleChangeRenderMode = useCallback(
     (next: PluginRenderMode) => {
@@ -304,6 +311,12 @@ export const PluginsView: React.FC<PluginsViewProps> = ({
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
+            <DownloadsTriggerButton
+              downloads={downloads}
+              onClick={onOpenDownloads}
+              compact
+            />
+
             {!directWebViewActive && (
               <button
                 type="button"

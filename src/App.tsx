@@ -3,8 +3,6 @@ import {
   Activity,
   CheckCircle2,
   ChevronDown,
-  Download,
-  ExternalLink,
   FileText,
   Layers,
   RefreshCw,
@@ -12,8 +10,12 @@ import {
   Server,
   Terminal,
   WifiOff,
-  X,
 } from 'lucide-react';
+import {
+  DownloadItem,
+  DownloadsSheet,
+  DownloadsTriggerButton,
+} from './components/DownloadsSheet';
 import { HostConnectionForm, HostEditorSheet } from './components/HostEditorSheet';
 import { HostSwitcherSheet } from './components/HostSwitcherSheet';
 import { HostsView } from './components/HostsView';
@@ -29,6 +31,7 @@ import {
   clearNativeBridgeSession,
   CockpitSocketSession,
   discoverCockpitPlugins,
+  setNativeKeepAlive,
 } from './lib/cockpitClient';
 import {
   clearLegacyDemoStorage,
@@ -36,8 +39,8 @@ import {
   saveHostsToVault,
 } from './lib/credentialVault';
 import {
+  cancelNativeDownload,
   openNativeDownloadedFile,
-  PluginDownloadEvent,
   subscribePluginDownloads,
 } from './lib/pluginRuntime';
 import {
@@ -92,13 +95,13 @@ export default function App() {
   const [editingHost, setEditingHost] = useState<HostConnection | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [wsNotice, setWsNotice] = useState<WsNoticeState>(null);
-  const [downloadNotice, setDownloadNotice] = useState<PluginDownloadEvent | null>(null);
+  const [downloads, setDownloads] = useState<DownloadItem[]>([]);
+  const [downloadsOpen, setDownloadsOpen] = useState(false);
   const [connectNonce, setConnectNonce] = useState(0);
 
   const sessionRef = useRef<CockpitSocketSession | null>(null);
   const retryTimerRef = useRef<number | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
-  const downloadTimerRef = useRef<number | null>(null);
   const connectingRef = useRef(false);
   const hadConnectedRef = useRef(false);
   const authFailedRef = useRef(false);
@@ -147,27 +150,67 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  // Subscribe to native Android file downloads triggered inside Cockpit plugins
+  // Subscribe to native Android file downloads (with live progress) triggered inside Cockpit plugins
   useEffect(() => {
     const unsub = subscribePluginDownloads((event) => {
-      if (downloadTimerRef.current !== null) {
-        window.clearTimeout(downloadTimerRef.current);
-        downloadTimerRef.current = null;
-      }
-      setDownloadNotice(event);
-      if (event.status === 'completed' || event.status === 'error') {
-        downloadTimerRef.current = window.setTimeout(() => {
-          downloadTimerRef.current = null;
-          setDownloadNotice((curr) => (curr === event ? null : curr));
-        }, event.status === 'completed' ? 12000 : 8000);
+      const id = event.id || `${event.filename}-${Date.now()}`;
+      setDownloads((prev) => {
+        const idx = prev.findIndex((d) => d.id === id);
+        const existing = idx >= 0 ? prev[idx] : null;
+        const nextItem: DownloadItem = {
+          id,
+          filename: event.filename || existing?.filename || 'download',
+          mimeType: event.mimeType || existing?.mimeType,
+          contentUri: event.contentUri || existing?.contentUri,
+          status: event.status,
+          bytesReceived:
+            typeof event.bytesReceived === 'number'
+              ? event.bytesReceived
+              : existing?.bytesReceived ?? 0,
+          totalBytes:
+            typeof event.totalBytes === 'number' && event.totalBytes > 0
+              ? event.totalBytes
+              : existing?.totalBytes ?? -1,
+          speedBps: typeof event.speedBps === 'number' ? event.speedBps : 0,
+          error: event.error,
+          updatedAt: Date.now(),
+        };
+        if (idx >= 0) {
+          const copy = [...prev];
+          copy[idx] = nextItem;
+          return copy;
+        }
+        return [nextItem, ...prev].slice(0, 30);
+      });
+
+      if (event.status === 'completed') {
+        showToast(`Saved ${event.filename}`);
+      } else if (event.status === 'error') {
+        showToast(`Download failed: ${event.filename}`);
       }
     });
+    return unsub;
+  }, [showToast]);
+
+  // Keep Android foreground keep-alive service active while connected or downloading
+  const hasActiveDownload = useMemo(
+    () => downloads.some((d) => d.status === 'started' || d.status === 'progress'),
+    [downloads]
+  );
+
+  useEffect(() => {
+    const keepAlive =
+      (Boolean(activeHost) &&
+        (diagnostic.phase === 'connected' ||
+          diagnostic.phase === 'opening-socket' ||
+          wsNotice?.kind === 'reconnecting')) ||
+      hasActiveDownload;
+    setNativeKeepAlive(keepAlive, activeHost?.label || 'Cockpit');
+  }, [activeHost, diagnostic.phase, wsNotice, hasActiveDownload]);
+
+  useEffect(() => {
     return () => {
-      unsub();
-      if (downloadTimerRef.current !== null) {
-        window.clearTimeout(downloadTimerRef.current);
-        downloadTimerRef.current = null;
-      }
+      setNativeKeepAlive(false);
     };
   }, []);
 
@@ -698,17 +741,23 @@ export default function App() {
             <span className="font-semibold text-[#E6EDF3] whitespace-nowrap">{pageTitle}</span>
           </div>
 
-          <button
-            type="button"
-            onClick={() => setQuickJumpOpen(true)}
-            aria-label="Open Quick Jump"
-            className="min-h-[44px] min-w-[44px] lg:px-3.5 rounded-xl bg-[#121821] border border-[#1E293B] text-slate-200 hover:bg-[#192230] inline-flex items-center justify-center gap-2 transition-colors cursor-pointer shrink-0"
-          >
-            <Search className="w-4 h-4" />
-            <span className="hidden lg:inline text-xs font-medium whitespace-nowrap">
-              Quick Jump
-            </span>
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <DownloadsTriggerButton
+              downloads={downloads}
+              onClick={() => setDownloadsOpen(true)}
+            />
+            <button
+              type="button"
+              onClick={() => setQuickJumpOpen(true)}
+              aria-label="Open Quick Jump"
+              className="min-h-[44px] min-w-[44px] lg:px-3.5 rounded-xl bg-[#121821] border border-[#1E293B] text-slate-200 hover:bg-[#192230] inline-flex items-center justify-center gap-2 transition-colors cursor-pointer shrink-0"
+            >
+              <Search className="w-4 h-4" />
+              <span className="hidden lg:inline text-xs font-medium whitespace-nowrap">
+                Quick Jump
+              </span>
+            </button>
+          </div>
         </header>
 
         <main className="flex-1 w-full max-w-7xl mx-auto px-4 lg:px-8 pt-5 pb-24 lg:pb-10">
@@ -761,6 +810,9 @@ export default function App() {
               plugins={plugins}
               activePlugin={activePlugin}
               loadingManifests={loadingManifests}
+              downloads={downloads}
+              downloadsOpen={downloadsOpen}
+              onOpenDownloads={() => setDownloadsOpen(true)}
               onSelectPlugin={setActivePlugin}
               onTogglePin={handleTogglePin}
               onToggleWebView={handleToggleWebViewPlugin}
@@ -789,6 +841,12 @@ export default function App() {
               phase={diagnostic.phase}
               session={sessionRef.current}
               onReconnect={() => setConnectNonce((n) => n + 1)}
+              onChangeShellUser={(username) => {
+                const next = hosts.map((h) =>
+                  h.id === activeHost.id ? { ...h, shellUser: username } : h
+                );
+                void persistHosts(next);
+              }}
             />
           )}
 
@@ -917,70 +975,29 @@ export default function App() {
         </div>
       )}
 
-      {/* In-App File Download Notification Banner (visible even over full-screen Live WebView plugins) */}
-      {downloadNotice && (
-        <div
-          role="status"
-          aria-live="polite"
-          className={`fixed top-1.5 inset-x-3 sm:left-auto sm:right-4 sm:w-auto z-[61] max-w-md mx-auto sm:mx-0 px-3.5 py-2 rounded-xl border shadow-xl backdrop-blur-md flex items-center justify-between gap-2.5 text-xs font-medium ${
-            downloadNotice.status === 'error'
-              ? 'bg-[#1D1014]/95 border-rose-500/50 text-rose-200'
-              : downloadNotice.status === 'completed'
-              ? 'bg-[#0F1E18]/95 border-emerald-500/50 text-emerald-100'
-              : 'bg-[#101827]/95 border-blue-500/50 text-blue-100'
-          }`}
-        >
-          <div className="flex items-center gap-2 min-w-0">
-            {downloadNotice.status === 'completed' ? (
-              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-            ) : (
-              <Download
-                className={`w-4 h-4 shrink-0 ${
-                  downloadNotice.status === 'error'
-                    ? 'text-rose-400'
-                    : 'text-blue-400 animate-pulse'
-                }`}
-              />
-            )}
-            <span className="truncate">
-              {downloadNotice.status === 'started'
-                ? `Downloading ${downloadNotice.filename}...`
-                : downloadNotice.status === 'completed'
-                ? `Saved to Downloads: ${downloadNotice.filename}`
-                : `Download failed: ${downloadNotice.error || downloadNotice.filename}`}
-            </span>
-          </div>
-
-          <div className="flex items-center gap-1.5 shrink-0">
-            {downloadNotice.status === 'completed' && downloadNotice.contentUri && (
-              <button
-                type="button"
-                onClick={() => {
-                  const opened = openNativeDownloadedFile(
-                    downloadNotice.contentUri!,
-                    downloadNotice.mimeType
-                  );
-                  if (!opened) {
-                    showToast('Saved in Android Downloads folder');
-                  }
-                }}
-                className="min-h-[30px] px-2.5 rounded-lg bg-emerald-500/20 border border-emerald-500/45 text-emerald-100 hover:bg-emerald-500/30 inline-flex items-center gap-1 cursor-pointer"
-              >
-                <ExternalLink className="w-3 h-3" />
-                <span>Open</span>
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => setDownloadNotice(null)}
-              aria-label="Dismiss download notification"
-              className="min-h-[30px] min-w-[30px] rounded-lg hover:bg-white/10 flex items-center justify-center cursor-pointer"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        </div>
-      )}
+      <DownloadsSheet
+        open={downloadsOpen}
+        onClose={() => setDownloadsOpen(false)}
+        downloads={downloads}
+        onOpenFile={(item) => {
+          if (!item.contentUri) return;
+          const opened = openNativeDownloadedFile(item.contentUri, item.mimeType);
+          if (!opened) {
+            showToast('Saved in Android Downloads folder');
+          }
+        }}
+        onCancel={(id) => {
+          cancelNativeDownload(id);
+        }}
+        onRemove={(id) => {
+          setDownloads((prev) => prev.filter((d) => d.id !== id));
+        }}
+        onClearFinished={() => {
+          setDownloads((prev) =>
+            prev.filter((d) => d.status === 'started' || d.status === 'progress')
+          );
+        }}
+      />
 
       {toast && (
         <div

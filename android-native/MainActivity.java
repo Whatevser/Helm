@@ -48,6 +48,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.json.JSONObject;
@@ -69,6 +70,7 @@ public class MainActivity extends BridgeActivity {
 
     private final ExecutorService downloadExecutor = Executors.newCachedThreadPool();
     private final ConcurrentHashMap<String, PendingBlobTransfer> pendingBlobTransfers = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, AtomicBoolean> activeDownloadCancels = new ConcurrentHashMap<>();
 
     private static final Pattern CD_FILENAME_STAR = Pattern.compile(
             "filename\\*\\s*=\\s*(?:UTF-8''|utf-8''|)([^;\\r\\n]+)",
@@ -80,19 +82,35 @@ public class MainActivity extends BridgeActivity {
     );
 
     private static final class PendingBlobTransfer {
+        final String id;
         final String filename;
         final String mimeType;
         final Uri mediaUri;
         final File legacyFile;
         final OutputStream out;
+        final long totalBytes;
+        final long startedAtMs;
         long bytesWritten = 0L;
+        long lastEmitMs = 0L;
+        volatile boolean cancelled = false;
 
-        PendingBlobTransfer(String filename, String mimeType, Uri mediaUri, File legacyFile, OutputStream out) {
+        PendingBlobTransfer(
+                String id,
+                String filename,
+                String mimeType,
+                Uri mediaUri,
+                File legacyFile,
+                OutputStream out,
+                long totalBytes
+        ) {
+            this.id = id;
             this.filename = filename;
             this.mimeType = mimeType;
             this.mediaUri = mediaUri;
             this.legacyFile = legacyFile;
             this.out = out;
+            this.totalBytes = totalBytes;
+            this.startedAtMs = System.currentTimeMillis();
         }
     }
 
@@ -167,20 +185,26 @@ public class MainActivity extends BridgeActivity {
     }
 
     private void emitDownloadEvent(
+            String id,
             String status,
             String filename,
             String mimeType,
             String contentUri,
-            long sizeBytes,
+            long bytesReceived,
+            long totalBytes,
+            long speedBps,
             String error
     ) {
         try {
             JSONObject obj = new JSONObject();
+            obj.put("id", id != null && !id.isEmpty() ? id : UUID.randomUUID().toString());
             obj.put("status", status);
             obj.put("filename", filename != null ? filename : "download");
             if (mimeType != null && !mimeType.isEmpty()) obj.put("mimeType", mimeType);
             if (contentUri != null && !contentUri.isEmpty()) obj.put("contentUri", contentUri);
-            if (sizeBytes >= 0) obj.put("sizeBytes", sizeBytes);
+            obj.put("bytesReceived", Math.max(bytesReceived, 0L));
+            obj.put("totalBytes", totalBytes);
+            if (speedBps >= 0) obj.put("speedBps", speedBps);
             if (error != null && !error.isEmpty()) obj.put("error", error);
             String quoted = JSONObject.quote(obj.toString());
             notifyMainWebView("window.__helmDownloadEvent && window.__helmDownloadEvent(" + quoted + ");");
@@ -236,7 +260,7 @@ public class MainActivity extends BridgeActivity {
         return sanitizeDownloadFilename(guessed, mimeType);
     }
 
-    private PendingBlobTransfer openDownloadSink(String filename, String mimeType) throws IOException {
+    private PendingBlobTransfer openDownloadSink(String id, String filename, String mimeType, long totalBytes) throws IOException {
         String safeName = sanitizeDownloadFilename(filename, mimeType);
         String safeMime = (mimeType != null && !mimeType.trim().isEmpty())
                 ? mimeType.split(";")[0].trim()
@@ -259,7 +283,7 @@ public class MainActivity extends BridgeActivity {
                 resolver.delete(uri, null, null);
                 throw new IOException("Unable to open output stream for download");
             }
-            return new PendingBlobTransfer(safeName, safeMime, uri, null, out);
+            return new PendingBlobTransfer(id, safeName, safeMime, uri, null, out, totalBytes);
         }
 
         File downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
@@ -270,7 +294,15 @@ public class MainActivity extends BridgeActivity {
         if (outFile.exists()) {
             outFile = new File(downloadsDir, System.currentTimeMillis() + "-" + safeName);
         }
-        return new PendingBlobTransfer(outFile.getName(), safeMime, Uri.fromFile(outFile), outFile, new FileOutputStream(outFile));
+        return new PendingBlobTransfer(
+                id,
+                outFile.getName(),
+                safeMime,
+                Uri.fromFile(outFile),
+                outFile,
+                new FileOutputStream(outFile),
+                totalBytes
+        );
     }
 
     private void finalizeDownloadSink(PendingBlobTransfer transfer) {
@@ -288,16 +320,19 @@ public class MainActivity extends BridgeActivity {
             }
         }
         emitDownloadEvent(
+                transfer.id,
                 "completed",
                 transfer.filename,
                 transfer.mimeType,
                 transfer.mediaUri != null ? transfer.mediaUri.toString() : "",
                 transfer.bytesWritten,
+                transfer.totalBytes > 0 ? transfer.totalBytes : transfer.bytesWritten,
+                0L,
                 null
         );
     }
 
-    private void abortDownloadSink(PendingBlobTransfer transfer, String errorMessage) {
+    private void abortDownloadSink(PendingBlobTransfer transfer, String status, String errorMessage) {
         try {
             transfer.out.close();
         } catch (IOException ignored) {
@@ -310,12 +345,32 @@ public class MainActivity extends BridgeActivity {
         } else if (transfer.legacyFile != null && transfer.legacyFile.exists()) {
             transfer.legacyFile.delete();
         }
-        emitDownloadEvent("error", transfer.filename, transfer.mimeType, "", -1, errorMessage);
+        emitDownloadEvent(
+                transfer.id,
+                status,
+                transfer.filename,
+                transfer.mimeType,
+                "",
+                transfer.bytesWritten,
+                transfer.totalBytes,
+                0L,
+                errorMessage
+        );
     }
 
-    private void startHttpDownload(String url, String userAgent, String contentDisposition, String mimeType) {
+    private void startHttpDownload(
+            String url,
+            String userAgent,
+            String contentDisposition,
+            String mimeType,
+            long hintLength
+    ) {
+        final String downloadId = UUID.randomUUID().toString();
+        final AtomicBoolean cancelFlag = new AtomicBoolean(false);
+        activeDownloadCancels.put(downloadId, cancelFlag);
+
         String initialName = extractFilenameFromDisposition(contentDisposition, url, mimeType);
-        emitDownloadEvent("started", initialName, mimeType, "", -1, null);
+        emitDownloadEvent(downloadId, "started", initialName, mimeType, "", 0L, hintLength, 0L, null);
 
         downloadExecutor.execute(() -> {
             HttpURLConnection conn = null;
@@ -325,7 +380,7 @@ public class MainActivity extends BridgeActivity {
                 conn = (HttpURLConnection) targetUrl.openConnection();
                 conn.setRequestMethod("GET");
                 conn.setConnectTimeout(15000);
-                conn.setReadTimeout(30000);
+                conn.setReadTimeout(45000);
                 conn.setInstanceFollowRedirects(true);
                 if (userAgent != null && !userAgent.isEmpty()) {
                     conn.setRequestProperty("User-Agent", userAgent);
@@ -351,25 +406,71 @@ public class MainActivity extends BridgeActivity {
                         url,
                         finalMime
                 );
+                long headerLen = conn.getContentLengthLong();
+                long totalBytes = headerLen > 0 ? headerLen : (hintLength > 0 ? hintLength : -1L);
 
-                sink = openDownloadSink(finalName, finalMime);
+                sink = openDownloadSink(downloadId, finalName, finalMime, totalBytes);
+                emitDownloadEvent(downloadId, "progress", sink.filename, sink.mimeType, "", 0L, totalBytes, 0L, null);
+
+                long lastProgressEmitMs = System.currentTimeMillis();
+                long lastProgressBytes = 0L;
+
                 try (InputStream in = conn.getInputStream()) {
                     byte[] buf = new byte[16384];
                     int n;
                     while ((n = in.read(buf)) != -1) {
+                        if (cancelFlag.get()) {
+                            abortDownloadSink(sink, "cancelled", null);
+                            sink = null;
+                            return;
+                        }
                         sink.out.write(buf, 0, n);
                         sink.bytesWritten += n;
+
+                        long now = System.currentTimeMillis();
+                        long dtMs = now - lastProgressEmitMs;
+                        if (dtMs >= 200) {
+                            long speedBps = Math.max(0L, ((sink.bytesWritten - lastProgressBytes) * 1000L) / Math.max(dtMs, 1L));
+                            emitDownloadEvent(
+                                    downloadId,
+                                    "progress",
+                                    sink.filename,
+                                    sink.mimeType,
+                                    "",
+                                    sink.bytesWritten,
+                                    totalBytes,
+                                    speedBps,
+                                    null
+                            );
+                            lastProgressEmitMs = now;
+                            lastProgressBytes = sink.bytesWritten;
+                        }
                     }
+                }
+
+                if (cancelFlag.get()) {
+                    abortDownloadSink(sink, "cancelled", null);
+                    sink = null;
+                    return;
                 }
                 finalizeDownloadSink(sink);
             } catch (Exception e) {
+                if (cancelFlag.get()) {
+                    if (sink != null) {
+                        abortDownloadSink(sink, "cancelled", null);
+                    } else {
+                        emitDownloadEvent(downloadId, "cancelled", initialName, mimeType, "", 0L, hintLength, 0L, null);
+                    }
+                    return;
+                }
                 String msg = e.getMessage() != null ? e.getMessage() : "Download failed";
                 if (sink != null) {
-                    abortDownloadSink(sink, msg);
+                    abortDownloadSink(sink, "error", msg);
                 } else {
-                    emitDownloadEvent("error", initialName, mimeType, "", -1, msg);
+                    emitDownloadEvent(downloadId, "error", initialName, mimeType, "", 0L, hintLength, 0L, msg);
                 }
             } finally {
+                activeDownloadCancels.remove(downloadId);
                 if (conn != null) {
                     conn.disconnect();
                 }
@@ -380,16 +481,30 @@ public class MainActivity extends BridgeActivity {
     private class HelmDownloaderInterface {
         @JavascriptInterface
         public String beginBlobDownload(String filename, String mimeType) {
+            return beginBlobDownloadWithSize(filename, mimeType, -1L);
+        }
+
+        @JavascriptInterface
+        public String beginBlobDownloadWithSize(String filename, String mimeType, long totalBytes) {
+            String id = UUID.randomUUID().toString();
             String safeName = sanitizeDownloadFilename(filename, mimeType);
-            emitDownloadEvent("started", safeName, mimeType, "", -1, null);
+            emitDownloadEvent(id, "started", safeName, mimeType, "", 0L, totalBytes, 0L, null);
             try {
-                PendingBlobTransfer transfer = openDownloadSink(safeName, mimeType);
-                String id = UUID.randomUUID().toString();
+                PendingBlobTransfer transfer = openDownloadSink(id, safeName, mimeType, totalBytes);
                 pendingBlobTransfers.put(id, transfer);
                 return id;
             } catch (Exception e) {
-                emitDownloadEvent("error", safeName, mimeType, "", -1,
-                        e.getMessage() != null ? e.getMessage() : "Unable to start download");
+                emitDownloadEvent(
+                        id,
+                        "error",
+                        safeName,
+                        mimeType,
+                        "",
+                        0L,
+                        totalBytes,
+                        0L,
+                        e.getMessage() != null ? e.getMessage() : "Unable to start download"
+                );
                 return "";
             }
         }
@@ -398,11 +513,29 @@ public class MainActivity extends BridgeActivity {
         public boolean appendBlobChunk(String transferId, String base64Chunk) {
             if (transferId == null || base64Chunk == null) return false;
             PendingBlobTransfer transfer = pendingBlobTransfers.get(transferId);
-            if (transfer == null) return false;
+            if (transfer == null || transfer.cancelled) return false;
             try {
                 byte[] decoded = Base64.decode(base64Chunk, Base64.DEFAULT);
                 transfer.out.write(decoded);
                 transfer.bytesWritten += decoded.length;
+
+                long now = System.currentTimeMillis();
+                if (now - transfer.lastEmitMs >= 160 || (transfer.totalBytes > 0 && transfer.bytesWritten >= transfer.totalBytes)) {
+                    long elapsedMs = Math.max(now - transfer.startedAtMs, 1L);
+                    long speedBps = (transfer.bytesWritten * 1000L) / elapsedMs;
+                    transfer.lastEmitMs = now;
+                    emitDownloadEvent(
+                            transfer.id,
+                            "progress",
+                            transfer.filename,
+                            transfer.mimeType,
+                            "",
+                            transfer.bytesWritten,
+                            transfer.totalBytes,
+                            speedBps,
+                            null
+                    );
+                }
                 return true;
             } catch (Exception e) {
                 return false;
@@ -413,7 +546,7 @@ public class MainActivity extends BridgeActivity {
         public void finishBlobDownload(String transferId) {
             if (transferId == null) return;
             PendingBlobTransfer transfer = pendingBlobTransfers.remove(transferId);
-            if (transfer != null) {
+            if (transfer != null && !transfer.cancelled) {
                 finalizeDownloadSink(transfer);
             }
         }
@@ -423,14 +556,27 @@ public class MainActivity extends BridgeActivity {
             if (transferId == null) return;
             PendingBlobTransfer transfer = pendingBlobTransfers.remove(transferId);
             if (transfer != null) {
-                abortDownloadSink(transfer, reason != null ? reason : "Download cancelled");
+                abortDownloadSink(
+                        transfer,
+                        transfer.cancelled ? "cancelled" : "error",
+                        transfer.cancelled ? null : (reason != null ? reason : "Download aborted")
+                );
             }
         }
 
         @JavascriptInterface
         public void reportDownloadError(String filename, String error) {
-            emitDownloadEvent("error", filename, "", "", -1,
-                    error != null ? error : "Download failed");
+            emitDownloadEvent(
+                    UUID.randomUUID().toString(),
+                    "error",
+                    sanitizeDownloadFilename(filename, null),
+                    "",
+                    "",
+                    0L,
+                    -1L,
+                    0L,
+                    error != null ? error : "Download failed"
+            );
         }
     }
 
@@ -552,6 +698,23 @@ public class MainActivity extends BridgeActivity {
                 return false;
             }
         }
+
+        @JavascriptInterface
+        public boolean cancelDownload(String downloadId) {
+            if (downloadId == null || downloadId.trim().isEmpty()) return false;
+            AtomicBoolean flag = activeDownloadCancels.get(downloadId);
+            if (flag != null) {
+                flag.set(true);
+                return true;
+            }
+            PendingBlobTransfer blob = pendingBlobTransfers.remove(downloadId);
+            if (blob != null) {
+                blob.cancelled = true;
+                abortDownloadSink(blob, "cancelled", null);
+                return true;
+            }
+            return false;
+        }
     }
 
     private class HelmBridgeInterface {
@@ -598,6 +761,15 @@ public class MainActivity extends BridgeActivity {
         @JavascriptInterface
         public String getLastUpstreamError() {
             return loopbackProxy != null ? loopbackProxy.getLastUpstreamError() : "";
+        }
+
+        @JavascriptInterface
+        public void setKeepAliveActive(boolean active, String hostLabel) {
+            if (active) {
+                HelmKeepAliveService.start(MainActivity.this, hostLabel);
+            } else {
+                HelmKeepAliveService.stop(MainActivity.this);
+            }
         }
     }
 
@@ -676,7 +848,7 @@ public class MainActivity extends BridgeActivity {
                 });
                 return;
             }
-            startHttpDownload(url, userAgent, contentDisposition, mimetype);
+            startHttpDownload(url, userAgent, contentDisposition, mimetype, contentLength);
         });
         pluginWebView.setWebChromeClient(new WebChromeClient());
         pluginWebView.setWebViewClient(new WebViewClient() {
@@ -842,7 +1014,12 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onDestroy() {
+        HelmKeepAliveService.stop(this);
         downloadExecutor.shutdownNow();
+        for (AtomicBoolean flag : activeDownloadCancels.values()) {
+            flag.set(true);
+        }
+        activeDownloadCancels.clear();
         for (PendingBlobTransfer transfer : pendingBlobTransfers.values()) {
             try {
                 transfer.out.close();
