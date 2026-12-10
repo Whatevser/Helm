@@ -8,8 +8,10 @@ import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.graphics.drawable.Icon;
 import android.net.Uri;
 import android.os.Build;
+import java.util.Collections;
 import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -35,7 +37,8 @@ public final class HelmNotificationHelper {
     private static final long PROGRESS_THROTTLE_MS = 450L;
 
     private static final ConcurrentHashMap<String, Long> lastDownloadNotifyMs = new ConcurrentHashMap<>();
-    private static final Set<Integer> activeDownloadNotifIds = ConcurrentHashMap.newKeySet();
+    private static final Set<Integer> activeDownloadNotifIds =
+            Collections.newSetFromMap(new ConcurrentHashMap<Integer, Boolean>());
 
     private HelmNotificationHelper() {}
 
@@ -203,7 +206,7 @@ public final class HelmNotificationHelper {
                     .setContentIntent(buildMainNavIntent(context, NAV_TARGET_DOWNLOADS, notifId));
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                builder.addAction(new Notification.Action.Builder(null, "Cancel", cancelPi).build());
+                builder.addAction(new Notification.Action.Builder((Icon) null, "Cancel", cancelPi).build());
             }
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
                 builder.setPriority(Notification.PRIORITY_LOW);

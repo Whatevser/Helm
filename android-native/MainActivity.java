@@ -483,7 +483,17 @@ public class MainActivity extends BridgeActivity {
                         url,
                         finalMime
                 );
-                long headerLen = conn.getContentLengthLong();
+                long headerLen = -1L;
+                String lenHeader = conn.getHeaderField("Content-Length");
+                if (lenHeader != null && !lenHeader.trim().isEmpty()) {
+                    try {
+                        headerLen = Long.parseLong(lenHeader.trim());
+                    } catch (NumberFormatException ignored) {
+                    }
+                }
+                if (headerLen <= 0) {
+                    headerLen = conn.getContentLength();
+                }
                 long totalBytes = headerLen > 0 ? headerLen : (hintLength > 0 ? hintLength : -1L);
 
                 sink = openDownloadSink(downloadId, finalName, finalMime, totalBytes);

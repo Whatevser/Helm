@@ -1,5 +1,6 @@
 package dev.helm.cockpit;
 
+import android.os.Build;
 import java.io.BufferedInputStream;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -462,14 +463,16 @@ public class CockpitLoopbackProxy {
             Socket raw = new Socket();
             raw.connect(new InetSocketAddress(cfg.host, cfg.port), CONNECT_TIMEOUT_MS);
             SSLSocket ssl = (SSLSocket) factory.createSocket(raw, cfg.host, cfg.port, true);
-            SSLParameters params = ssl.getSSLParameters();
-            if (!isIpLiteral(cfg.host)) {
-                params.setServerNames(Collections.singletonList(new SNIHostName(cfg.host)));
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                SSLParameters params = ssl.getSSLParameters();
+                if (!isIpLiteral(cfg.host)) {
+                    params.setServerNames(Collections.singletonList(new SNIHostName(cfg.host)));
+                }
+                if (!cfg.allowSelfSignedTls) {
+                    params.setEndpointIdentificationAlgorithm("HTTPS");
+                }
+                ssl.setSSLParameters(params);
             }
-            if (!cfg.allowSelfSignedTls) {
-                params.setEndpointIdentificationAlgorithm("HTTPS");
-            }
-            ssl.setSSLParameters(params);
             ssl.setSoTimeout(HTTP_READ_TIMEOUT_MS);
             ssl.startHandshake();
             return ssl;

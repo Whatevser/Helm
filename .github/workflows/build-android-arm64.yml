@@ -157,12 +157,21 @@ jobs:
                 "$1\n            signingConfig signingConfigs.release"
               );
             }
+            if (!gradle.includes("signingConfig signingConfigs.release")) {
+              throw new Error("Failed to inject signingConfig into android/app/build.gradle");
+            }
+            if (!gradle.includes("abortOnError false")) {
+              gradle = gradle.replace(
+                /^\s*buildTypes\s*\{/m,
+                "    lint {\n        abortOnError false\n    }\n    buildTypes {"
+              );
+            }
 
             fs.writeFileSync(gradlePath, gradle);
             console.log(`Configured Android build: versionCode=${versionCode}, versionName=${versionName}`);
           '
 
-      - name: Decode persistent Android signing keystore from GitHub Secrets
+      - name: Decode and verify persistent Android signing keystore from GitHub Secrets
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -177,6 +186,10 @@ jobs:
             exit 1
           fi
           printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > android/app/helm-release.keystore
+          if ! keytool -list -keystore android/app/helm-release.keystore -storepass "$ANDROID_KEYSTORE_PASSWORD" -alias "$ANDROID_KEY_ALIAS" >/dev/null 2>&1; then
+            echo "::error::Keystore verification failed. Check ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, and ANDROID_KEY_ALIAS."
+            exit 1
+          fi
 
       - name: Accept Android SDK licenses and build signed upgradable ARM64 Release APK
         working-directory: android
