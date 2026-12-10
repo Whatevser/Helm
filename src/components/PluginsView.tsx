@@ -120,7 +120,8 @@ export const PluginsView: React.FC<PluginsViewProps> = ({
       return;
     }
 
-    const startDirectWebView = webViewSetRef.current.has(activePlugin.id);
+    const startDirectWebView =
+      Boolean(activePlugin.forceRawWebView) || webViewSetRef.current.has(activePlugin.id);
     loadedRawRef.current = startDirectWebView;
     setDirectWebViewActive(startDirectWebView);
     setSnapshot(null);

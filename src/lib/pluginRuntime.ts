@@ -4,6 +4,15 @@ import {
   SemanticPluginSnapshot,
 } from '../types/semanticPlugin';
 
+export interface PluginDownloadEvent {
+  status: 'started' | 'completed' | 'error';
+  filename: string;
+  mimeType?: string;
+  contentUri?: string;
+  sizeBytes?: number;
+  error?: string;
+}
+
 interface HelmPluginRuntimeApi {
   isAvailable?: () => boolean;
   openPlugin?: (url: string, topCssPx: number) => void;
@@ -13,6 +22,7 @@ interface HelmPluginRuntimeApi {
   execAction?: (cmdJson: string) => void;
   reloadPlugin?: () => void;
   closePlugin?: () => void;
+  openDownloadedFile?: (contentUri: string, mimeType: string) => boolean;
 }
 
 declare global {
@@ -21,12 +31,14 @@ declare global {
     __helmReceivePluginSnapshot?: (rawJson: string) => void;
     __helmOpenPluginDrawer?: () => void;
     __helmHandleAndroidBack?: () => void;
+    __helmDownloadEvent?: (rawJson: string) => void;
   }
 }
 
 const snapshotListeners = new Set<(snapshot: SemanticPluginSnapshot) => void>();
 const drawerListeners = new Set<() => void>();
 const backListeners = new Set<() => void>();
+const downloadListeners = new Set<(event: PluginDownloadEvent) => void>();
 
 function ensureGlobalHooksInstalled() {
   if (typeof window === 'undefined') return;
@@ -51,6 +63,17 @@ function ensureGlobalHooksInstalled() {
   if (!window.__helmHandleAndroidBack) {
     window.__helmHandleAndroidBack = () => {
       backListeners.forEach((cb) => cb());
+    };
+  }
+
+  if (!window.__helmDownloadEvent) {
+    window.__helmDownloadEvent = (rawJson: string) => {
+      try {
+        const parsed = JSON.parse(rawJson) as PluginDownloadEvent;
+        downloadListeners.forEach((cb) => cb(parsed));
+      } catch {
+        // ignore malformed download event
+      }
     };
   }
 }
@@ -107,6 +130,11 @@ export function closeNativePlugin(): void {
   window.HelmPluginRuntime?.closePlugin?.();
 }
 
+export function openNativeDownloadedFile(contentUri: string, mimeType?: string): boolean {
+  if (!contentUri) return false;
+  return Boolean(window.HelmPluginRuntime?.openDownloadedFile?.(contentUri, mimeType || '*/*'));
+}
+
 export function subscribePluginSnapshots(
   cb: (snapshot: SemanticPluginSnapshot) => void
 ): () => void {
@@ -130,5 +158,13 @@ export function subscribeNativeBackPress(cb: () => void): () => void {
   backListeners.add(cb);
   return () => {
     backListeners.delete(cb);
+  };
+}
+
+export function subscribePluginDownloads(cb: (event: PluginDownloadEvent) => void): () => void {
+  ensureGlobalHooksInstalled();
+  downloadListeners.add(cb);
+  return () => {
+    downloadListeners.delete(cb);
   };
 }

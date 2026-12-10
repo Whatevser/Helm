@@ -1,10 +1,15 @@
 import {
+  DetailedMetricsSample,
   DiscoveredPlugin,
   DiskMountInfo,
   HostConnection,
   JournalSeverity,
   LiveJournalEntry,
   LiveSystemSnapshot,
+  MetricsDiskRate,
+  MetricsInterfaceRate,
+  PcpStatusInfo,
+  TopProcessInfo,
   TransportMode,
 } from '../types/cockpit';
 
@@ -529,6 +534,41 @@ export async function discoverCockpitPlugins(
   return plugins.sort((a, b) => a.order - b.order || a.label.localeCompare(b.label));
 }
 
+export function buildCockpitMetricsPlugin(
+  host: HostConnection,
+  discovered: DiscoveredPlugin[]
+): DiscoveredPlugin {
+  const existing = discovered.find(
+    (p) =>
+      p.packageName === 'metrics' ||
+      p.id.toLowerCase().includes('metrics') ||
+      p.path.toLowerCase().includes('metrics')
+  );
+  if (existing) {
+    return { ...existing, forceRawWebView: true };
+  }
+  const transport = configureAndroidBridge(host);
+  return {
+    id: 'metrics:system:index',
+    packageName: 'metrics',
+    entryKey: 'metrics',
+    section: 'menu',
+    label: 'Metrics & History',
+    path: 'index.html',
+    url: resolvePluginEntryUrl(transport.httpBaseUrl, 'metrics', 'index.html', transport.bridgeToken),
+    order: 5,
+    keywords: ['metrics', 'cpu', 'memory', 'disk', 'network', 'pcp'],
+    forceRawWebView: true,
+  };
+}
+
+function sanitizePosixUsername(raw?: string): string {
+  if (!raw) return '';
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === 'root') return '';
+  return /^[a-z_][a-z0-9_-]{0,31}\$?$/.test(trimmed) ? trimmed : '';
+}
+
 export interface SpawnResult {
   stdout: string;
   problem?: string;
@@ -558,6 +598,28 @@ interface NetStatSample {
   at: number;
 }
 
+interface DetailedCpuSample {
+  user: number;
+  nice: number;
+  system: number;
+  idle: number;
+  iowait: number;
+  irq: number;
+  softirq: number;
+  steal: number;
+  total: number;
+}
+
+interface DetailedDiskSample {
+  at: number;
+  devices: Record<string, { readBytes: number; writeBytes: number }>;
+}
+
+interface DetailedNetSample {
+  at: number;
+  interfaces: Record<string, { rx: number; tx: number }>;
+}
+
 /**
  * Real Cockpit WebSocket Bridge session (`/cockpit/socket`).
  * Implements Cockpit's `cockpit1` framing protocol (`<channel>\n<payload>`)
@@ -577,6 +639,9 @@ export class CockpitSocketSession {
   private readyWaiters: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
   private lastCpuSample: CpuStatSample | null = null;
   private lastNetSample: NetStatSample | null = null;
+  private lastDetailedCpu: DetailedCpuSample | null = null;
+  private lastDetailedDisk: DetailedDiskSample | null = null;
+  private lastDetailedNet: DetailedNetSample | null = null;
 
   connect(
     host: HostConnection,
@@ -837,24 +902,87 @@ export class CockpitSocketSession {
     });
   }
 
+  async resolveShellUser(preferredUser?: string): Promise<{
+    user: string;
+    droppedFromRoot: boolean;
+  }> {
+    const safePreferred = sanitizePosixUsername(preferredUser);
+    const script = [
+      'CUR_UID="$(id -u 2>/dev/null || echo 1000)"',
+      'CUR_USER="$(id -un 2>/dev/null || echo user)"',
+      'if [ "$CUR_UID" -ne 0 ]; then',
+      '  printf "%s\\t0\\n" "$CUR_USER"',
+      '  exit 0',
+      'fi',
+      `TARGET='${safePreferred}'`,
+      'if [ -n "$TARGET" ]; then',
+      '  T_UID="$(id -u "$TARGET" 2>/dev/null || echo 0)"',
+      '  if [ "$T_UID" -eq 0 ]; then TARGET=""; fi',
+      'fi',
+      'if [ -z "$TARGET" ]; then',
+      '  TARGET="$(awk -F: \'$3 >= 1000 && $3 < 65534 && $7 !~ /(nologin|false)$/ { print $1; exit }\' /etc/passwd 2>/dev/null)"',
+      'fi',
+      'if [ -n "$TARGET" ]; then',
+      '  printf "%s\\t1\\n" "$TARGET"',
+      'else',
+      '  printf "nobody\\t1\\n"',
+      'fi',
+    ].join('\n');
+
+    const res = await this.spawn(['/bin/sh', '-c', script], { superuser: 'none', timeoutMs: 5000 });
+    const line = res.stdout.trim().split('\n')[0] || '';
+    const [user, dropped] = line.split('\t');
+    return {
+      user: user?.trim() || safePreferred || 'user',
+      droppedFromRoot: dropped?.trim() === '1',
+    };
+  }
+
   openShell(
     cols: number,
     rows: number,
-    callbacks: { onData: (chunk: string) => void; onClose: (problem?: string) => void }
+    callbacks: { onData: (chunk: string) => void; onClose: (problem?: string) => void },
+    opts?: { preferredUser?: string }
   ): PtyHandle | null {
     if (!this.isOpen()) return null;
     const channel = `helm-pty-${this.seq++}`;
+    const safePreferred = sanitizePosixUsername(opts?.preferredUser);
 
     this.channels.set(channel, {
       onData: callbacks.onData,
       onClose: (problem) => callbacks.onClose(problem),
     });
 
+    const bootstrap = [
+      'if [ "$(id -u)" -ne 0 ]; then',
+      '  exec "${SHELL:-/bin/bash}" -l',
+      'fi',
+      `TARGET='${safePreferred}'`,
+      'if [ -n "$TARGET" ]; then',
+      '  T_UID="$(id -u "$TARGET" 2>/dev/null || echo 0)"',
+      '  if [ "$T_UID" -eq 0 ]; then TARGET=""; fi',
+      'fi',
+      'if [ -z "$TARGET" ]; then',
+      '  TARGET="$(awk -F: \'$3 >= 1000 && $3 < 65534 && $7 !~ /(nologin|false)$/ { print $1; exit }\' /etc/passwd 2>/dev/null)"',
+      'fi',
+      'if [ -n "$TARGET" ]; then',
+      '  if command -v su >/dev/null 2>&1; then',
+      '    exec su - "$TARGET"',
+      '  elif command -v runuser >/dev/null 2>&1; then',
+      '    exec runuser -l "$TARGET"',
+      '  fi',
+      'fi',
+      'if id -u nobody >/dev/null 2>&1 && command -v su >/dev/null 2>&1; then',
+      '  exec su -s /bin/sh nobody',
+      'fi',
+      'exec /bin/bash -i',
+    ].join('\n');
+
     this.sendControl({
       command: 'open',
       channel,
       payload: 'stream',
-      spawn: ['/bin/bash', '-i'],
+      spawn: ['/bin/sh', '-c', bootstrap],
       pty: true,
       environ: ['TERM=xterm-256color', 'LANG=C.UTF-8'],
       window: { rows, cols },
@@ -1089,6 +1217,231 @@ export class CockpitSocketSession {
     }
 
     return entries;
+  }
+
+  async checkPcpStatus(): Promise<PcpStatusInfo> {
+    try {
+      const res = await this.spawn(
+        [
+          '/bin/sh',
+          '-c',
+          'printf "%s\\n%s\\n" "$(systemctl is-active pmcd 2>/dev/null || echo inactive)" "$(systemctl is-active pmlogger 2>/dev/null || echo inactive)"',
+        ],
+        { timeoutMs: 5000 }
+      );
+      const lines = res.stdout.trim().split('\n');
+      return {
+        pmcdActive: (lines[0] || '').trim() === 'active',
+        pmloggerActive: (lines[1] || '').trim() === 'active',
+        checked: true,
+      };
+    } catch {
+      return { pmcdActive: false, pmloggerActive: false, checked: true };
+    }
+  }
+
+  async fetchDetailedMetricsSample(): Promise<DetailedMetricsSample> {
+    const script = [
+      'echo "===CPU==="',
+      'head -n 1 /proc/stat 2>/dev/null',
+      'nproc 2>/dev/null || echo 1',
+      'cat /proc/loadavg 2>/dev/null || echo "0 0 0"',
+      'echo "===MEM==="',
+      'grep -E "^(MemTotal|MemAvailable|Buffers|Cached|SReclaimable|SwapTotal|SwapFree):" /proc/meminfo 2>/dev/null',
+      'echo "===DISKIO==="',
+      'for d in /sys/block/*; do',
+      '  name="$(basename "$d")"',
+      '  case "$name" in loop*|ram*|dm-*|sr*) continue ;; esac',
+      '  if [ -r "$d/stat" ]; then printf "%s %s\\n" "$name" "$(cat "$d/stat")"; fi',
+      'done 2>/dev/null',
+      'echo "===NET==="',
+      'tail -n +3 /proc/net/dev 2>/dev/null',
+      'echo "===PS==="',
+      'ps -eo pid=,comm=,pcpu=,pmem= --sort=-pcpu 2>/dev/null | head -n 8',
+    ].join('\n');
+
+    const res = await this.spawn(['/bin/sh', '-c', script], { timeoutMs: 8000 });
+    const sections: Record<string, string[]> = {};
+    let current = '';
+    for (const rawLine of res.stdout.split('\n')) {
+      const line = rawLine.trimEnd();
+      const marker = /^===([A-Z]+)===$/.exec(line.trim());
+      if (marker) {
+        current = marker[1];
+        sections[current] = [];
+      } else if (current && line.trim() !== '') {
+        sections[current].push(line);
+      }
+    }
+
+    const now = Date.now();
+    const cpuLines = sections.CPU ?? [];
+    const cpuNums = (cpuLines[0] || '')
+      .replace(/^cpu\s+/, '')
+      .trim()
+      .split(/\s+/)
+      .map((n) => parseInt(n, 10) || 0);
+    const cpuCores = Math.max(parseInt(cpuLines[1] || '1', 10) || 1, 1);
+    const loadParts = (cpuLines[2] || '0 0 0').split(/\s+/).map((n) => parseFloat(n) || 0);
+    const loadAvg: [number, number, number] = [
+      loadParts[0] ?? 0,
+      loadParts[1] ?? 0,
+      loadParts[2] ?? 0,
+    ];
+
+    let cpuTotalPct = 0;
+    let cpuUserPct = 0;
+    let cpuSystemPct = 0;
+    let cpuIowaitPct = 0;
+
+    if (cpuNums.length >= 5) {
+      const user = cpuNums[0] ?? 0;
+      const nice = cpuNums[1] ?? 0;
+      const system = cpuNums[2] ?? 0;
+      const idle = cpuNums[3] ?? 0;
+      const iowait = cpuNums[4] ?? 0;
+      const irq = cpuNums[5] ?? 0;
+      const softirq = cpuNums[6] ?? 0;
+      const steal = cpuNums[7] ?? 0;
+      const total = user + nice + system + idle + iowait + irq + softirq + steal;
+
+      if (this.lastDetailedCpu && total > this.lastDetailedCpu.total) {
+        const dTotal = total - this.lastDetailedCpu.total;
+        const dUser = Math.max(0, user + nice - (this.lastDetailedCpu.user + this.lastDetailedCpu.nice));
+        const dSys = Math.max(
+          0,
+          system + irq + softirq + steal - (this.lastDetailedCpu.system + this.lastDetailedCpu.irq + this.lastDetailedCpu.softirq + this.lastDetailedCpu.steal)
+        );
+        const dIowait = Math.max(0, iowait - this.lastDetailedCpu.iowait);
+        const dIdle = Math.max(0, idle + iowait - (this.lastDetailedCpu.idle + this.lastDetailedCpu.iowait));
+
+        cpuUserPct = Math.min(100, Math.round((dUser / dTotal) * 1000) / 10);
+        cpuSystemPct = Math.min(100, Math.round((dSys / dTotal) * 1000) / 10);
+        cpuIowaitPct = Math.min(100, Math.round((dIowait / dTotal) * 1000) / 10);
+        cpuTotalPct = Math.min(100, Math.max(0, Math.round(((dTotal - dIdle) / dTotal) * 1000) / 10));
+      }
+      this.lastDetailedCpu = { user, nice, system, idle, iowait, irq, softirq, steal, total };
+    }
+
+    const memMap: Record<string, number> = {};
+    for (const line of sections.MEM ?? []) {
+      const m = /^(\w+):\s+(\d+)/.exec(line);
+      if (m) memMap[m[1]] = parseInt(m[2], 10) * 1024;
+    }
+    const memTotalBytes = memMap.MemTotal ?? 0;
+    const memAvailBytes = memMap.MemAvailable ?? 0;
+    const memUsedBytes = Math.max(0, memTotalBytes - memAvailBytes);
+    const memCachedBytes = (memMap.Cached ?? 0) + (memMap.SReclaimable ?? 0);
+    const memBuffersBytes = memMap.Buffers ?? 0;
+    const swapTotalBytes = memMap.SwapTotal ?? 0;
+    const swapFreeBytes = memMap.SwapFree ?? 0;
+    const swapUsedBytes = Math.max(0, swapTotalBytes - swapFreeBytes);
+
+    const currDisks: Record<string, { readBytes: number; writeBytes: number }> = {};
+    for (const line of sections.DISKIO ?? []) {
+      const parts = line.trim().split(/\s+/);
+      if (parts.length >= 8) {
+        const device = parts[0];
+        // /sys/block/<dev>/stat: field 3 (idx 3) = sectors read, field 7 (idx 7) = sectors written (512B each)
+        const sectorsRead = parseInt(parts[3], 10) || 0;
+        const sectorsWritten = parseInt(parts[7], 10) || 0;
+        currDisks[device] = {
+          readBytes: sectorsRead * 512,
+          writeBytes: sectorsWritten * 512,
+        };
+      }
+    }
+
+    let diskReadBps = 0;
+    let diskWriteBps = 0;
+    const diskDevices: MetricsDiskRate[] = [];
+    if (this.lastDetailedDisk && now > this.lastDetailedDisk.at) {
+      const dtSec = Math.max((now - this.lastDetailedDisk.at) / 1000, 0.25);
+      for (const [device, cur] of Object.entries(currDisks)) {
+        const prev = this.lastDetailedDisk.devices[device];
+        const rBps = prev ? Math.max(0, (cur.readBytes - prev.readBytes) / dtSec) : 0;
+        const wBps = prev ? Math.max(0, (cur.writeBytes - prev.writeBytes) / dtSec) : 0;
+        diskReadBps += rBps;
+        diskWriteBps += wBps;
+        diskDevices.push({ device, readBps: rBps, writeBps: wBps });
+      }
+    } else {
+      for (const device of Object.keys(currDisks)) {
+        diskDevices.push({ device, readBps: 0, writeBps: 0 });
+      }
+    }
+    this.lastDetailedDisk = { at: now, devices: currDisks };
+
+    const currNets: Record<string, { rx: number; tx: number }> = {};
+    for (const line of sections.NET ?? []) {
+      const colonIdx = line.indexOf(':');
+      if (colonIdx === -1) continue;
+      const iface = line.slice(0, colonIdx).trim();
+      if (!iface || iface === 'lo') continue;
+      const stats = line.slice(colonIdx + 1).trim().split(/\s+/);
+      if (stats.length >= 9) {
+        currNets[iface] = {
+          rx: parseInt(stats[0], 10) || 0,
+          tx: parseInt(stats[8], 10) || 0,
+        };
+      }
+    }
+
+    let netRxBps = 0;
+    let netTxBps = 0;
+    const netInterfaces: MetricsInterfaceRate[] = [];
+    if (this.lastDetailedNet && now > this.lastDetailedNet.at) {
+      const dtSec = Math.max((now - this.lastDetailedNet.at) / 1000, 0.25);
+      for (const [name, cur] of Object.entries(currNets)) {
+        const prev = this.lastDetailedNet.interfaces[name];
+        const rxBps = prev ? Math.max(0, (cur.rx - prev.rx) / dtSec) : 0;
+        const txBps = prev ? Math.max(0, (cur.tx - prev.tx) / dtSec) : 0;
+        netRxBps += rxBps;
+        netTxBps += txBps;
+        netInterfaces.push({ name, rxBps, txBps });
+      }
+    } else {
+      for (const name of Object.keys(currNets)) {
+        netInterfaces.push({ name, rxBps: 0, txBps: 0 });
+      }
+    }
+    this.lastDetailedNet = { at: now, interfaces: currNets };
+
+    const topProcesses: TopProcessInfo[] = [];
+    for (const line of sections.PS ?? []) {
+      const parts = line.trim().split(/\s+/);
+      if (parts.length >= 4) {
+        topProcesses.push({
+          pid: parts[0],
+          command: parts.slice(1, parts.length - 2).join(' '),
+          cpuPercent: parseFloat(parts[parts.length - 2]) || 0,
+          memPercent: parseFloat(parts[parts.length - 1]) || 0,
+        });
+      }
+    }
+
+    return {
+      timestamp: now,
+      cpuTotalPct,
+      cpuUserPct,
+      cpuSystemPct,
+      cpuIowaitPct,
+      cpuCores,
+      loadAvg,
+      memTotalBytes,
+      memUsedBytes,
+      memCachedBytes,
+      memBuffersBytes,
+      swapTotalBytes,
+      swapUsedBytes,
+      diskReadBps,
+      diskWriteBps,
+      diskDevices,
+      netRxBps,
+      netTxBps,
+      netInterfaces,
+      topProcesses,
+    };
   }
 
   async triggerPower(action: 'reboot' | 'poweroff'): Promise<SpawnResult> {

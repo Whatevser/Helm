@@ -41,6 +41,8 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
   const [buffer, setBuffer] = useState('');
   const [lineInput, setLineInput] = useState('');
   const [ptyState, setPtyState] = useState<'idle' | 'open' | 'closed'>('idle');
+  const [activeShellUser, setActiveShellUser] = useState<string>('');
+  const [droppedFromRoot, setDroppedFromRoot] = useState(false);
   const [restartNonce, setRestartNonce] = useState(0);
 
   const ptyRef = useRef<PtyHandle | null>(null);
@@ -50,26 +52,50 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
   useEffect(() => {
     if (phase !== 'connected' || !session || !session.isOpen()) {
       setPtyState('idle');
+      setActiveShellUser('');
+      setDroppedFromRoot(false);
       return;
     }
 
+    let cancelled = false;
     setBuffer('');
-    const handle = session.openShell(90, 28, {
-      onData: (chunk) => {
-        const cleaned = stripAnsi(chunk);
-        if (!cleaned) return;
-        setBuffer((prev) => {
-          const next = prev + cleaned;
-          return next.length > 60000 ? next.slice(next.length - 50000) : next;
-        });
+
+    session
+      .resolveShellUser(host.shellUser)
+      .then((info) => {
+        if (!cancelled) {
+          setActiveShellUser(info.user);
+          setDroppedFromRoot(info.droppedFromRoot);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setActiveShellUser(host.shellUser || (host.username !== 'root' ? host.username : 'user'));
+          setDroppedFromRoot(false);
+        }
+      });
+
+    const handle = session.openShell(
+      90,
+      28,
+      {
+        onData: (chunk) => {
+          const cleaned = stripAnsi(chunk);
+          if (!cleaned) return;
+          setBuffer((prev) => {
+            const next = prev + cleaned;
+            return next.length > 60000 ? next.slice(next.length - 50000) : next;
+          });
+        },
+        onClose: (problem) => {
+          setPtyState('closed');
+          setBuffer((prev) =>
+            prev + `\n[Shell closed${problem ? `: ${problem}` : ''}]\n`
+          );
+        },
       },
-      onClose: (problem) => {
-        setPtyState('closed');
-        setBuffer((prev) =>
-          prev + `\n[Shell closed${problem ? `: ${problem}` : ''}]\n`
-        );
-      },
-    });
+      { preferredUser: host.shellUser }
+    );
 
     if (handle) {
       ptyRef.current = handle;
@@ -77,10 +103,11 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
     }
 
     return () => {
+      cancelled = true;
       handle?.close();
       ptyRef.current = null;
     };
-  }, [phase, session, host.id, restartNonce]);
+  }, [phase, session, host.id, host.shellUser, host.username, restartNonce]);
 
   useEffect(() => {
     if (scrollRef.current) {
@@ -97,7 +124,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
         <div className="space-y-1">
           <h2 className="text-base font-semibold text-[#E6EDF3]">Shell Disconnected</h2>
           <p className="text-sm text-slate-400">
-            Connect to {host.label} to open a live /bin/bash PTY over /cockpit/socket.
+            Connect to {host.label} to open a non-root interactive PTY over /cockpit/socket.
           </p>
         </div>
         <button
@@ -129,16 +156,23 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
     inputRef.current?.focus();
   };
 
+  const displayUser =
+    activeShellUser || host.shellUser || (host.username !== 'root' ? host.username : 'user');
+
   return (
     <div className="flex flex-col h-[calc(100dvh-152px)] lg:h-[calc(100dvh-108px)] rounded-2xl bg-[#0B0F14] border border-[#1E293B] overflow-hidden">
       {/* Terminal Header */}
       <div className="px-4 py-2.5 border-b border-[#1E293B] bg-[#0E131B] flex items-center justify-between gap-3 shrink-0">
         <div className="min-w-0">
           <div className="text-xs font-mono font-medium text-slate-200 truncate">
-            {host.username}@{host.hostname}:{host.port}
+            {displayUser}@{host.hostname}:{host.port}
           </div>
           <div className="text-[11px] font-mono text-slate-400 truncate">
-            {ptyState === 'open' ? 'PTY active (/bin/bash)' : 'PTY closed'}
+            {ptyState === 'open'
+              ? droppedFromRoot
+                ? 'Non-root user shell · use sudo if needed'
+                : 'User shell active'
+              : 'PTY closed'}
           </div>
         </div>
         <div className="flex items-center gap-1.5 shrink-0">

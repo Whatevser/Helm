@@ -46,6 +46,7 @@ public class CockpitLoopbackProxy {
 
     private final String bridgeToken;
     private final String semanticBridgeJs;
+    private final String downloadBridgeJs;
     private final String mobileFallbackCss;
     private final ExecutorService executor = Executors.newCachedThreadPool();
     private final ConcurrentHashMap<String, String> cookieJar = new ConcurrentHashMap<>();
@@ -93,11 +94,16 @@ public class CockpitLoopbackProxy {
     }
 
     public CockpitLoopbackProxy() {
-        this("", "");
+        this("", "", "");
     }
 
     public CockpitLoopbackProxy(String semanticBridgeJs, String mobileFallbackCss) {
+        this(semanticBridgeJs, "", mobileFallbackCss);
+    }
+
+    public CockpitLoopbackProxy(String semanticBridgeJs, String downloadBridgeJs, String mobileFallbackCss) {
         this.semanticBridgeJs = semanticBridgeJs != null ? semanticBridgeJs : "";
+        this.downloadBridgeJs = downloadBridgeJs != null ? downloadBridgeJs : "";
         this.mobileFallbackCss = mobileFallbackCss != null ? mobileFallbackCss : "";
         byte[] bytes = new byte[32];
         new SecureRandom().nextBytes(bytes);
@@ -352,6 +358,11 @@ public class CockpitLoopbackProxy {
             // Serve local Helm injected assets directly from memory
             if ("GET".equals(method) && "/__helm/semantic-bridge.js".equals(cleanTarget)) {
                 writeAssetResponse(clientOut, "application/javascript; charset=utf-8", semanticBridgeJs, corsOrigin);
+                client.close();
+                return;
+            }
+            if ("GET".equals(method) && "/__helm/download-bridge.js".equals(cleanTarget)) {
+                writeAssetResponse(clientOut, "application/javascript; charset=utf-8", downloadBridgeJs, corsOrigin);
                 client.close();
                 return;
             }
@@ -834,6 +845,7 @@ public class CockpitLoopbackProxy {
                 + "document.documentElement.setAttribute('data-bs-theme','dark');"
                 + "document.documentElement.setAttribute('data-theme','dark');}catch(e){}</script>"
                 + "<link rel=\"stylesheet\" href=\"/__helm/mobile-fallback.css\">"
+                + (!downloadBridgeJs.isEmpty() ? "<script src=\"/__helm/download-bridge.js\"></script>" : "")
                 + (includeSemanticBridge ? "<script src=\"/__helm/semantic-bridge.js\"></script>" : "");
         String lower = html.toLowerCase(Locale.US);
         int headIdx = lower.indexOf("<head");

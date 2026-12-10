@@ -1,12 +1,11 @@
 import React, { useState } from 'react';
 import {
   AlertTriangle,
+  BarChart3,
   ChevronRight,
   Globe,
   HardDrive,
   Layers,
-  Pause,
-  Play,
   Power,
   RefreshCw,
   Settings2,
@@ -17,6 +16,7 @@ import {
   DiscoveredPlugin,
   HostConnection,
   LiveSystemSnapshot,
+  MetricsSectionId,
   NavTabId,
   SessionDiagnostic,
 } from '../types/cockpit';
@@ -29,11 +29,10 @@ interface OverviewViewProps {
   cpuHistory: number[];
   memHistory: number[];
   plugins: DiscoveredPlugin[];
-  pollingPaused: boolean;
-  onTogglePolling: () => void;
   onRefreshNow: () => void;
   onReconnect: () => void;
   onEditHost: () => void;
+  onOpenMetrics: (section: MetricsSectionId) => void;
   onOpenPlugin: (plugin: DiscoveredPlugin) => void;
   onToggleWebView: (pluginId: string) => void;
   onOpenTab: (tab: NavTabId) => void;
@@ -128,11 +127,10 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   cpuHistory,
   memHistory,
   plugins,
-  pollingPaused,
-  onTogglePolling,
   onRefreshNow,
   onReconnect,
   onEditHost,
+  onOpenMetrics,
   onOpenPlugin,
   onToggleWebView,
   onOpenTab,
@@ -213,11 +211,11 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
               <>
                 <button
                   type="button"
-                  onClick={onTogglePolling}
+                  onClick={() => onOpenMetrics('all')}
                   className="min-h-[44px] px-3.5 py-2 rounded-xl border border-[#1E293B] bg-[#0B0F14] text-xs font-medium text-slate-200 hover:bg-[#192230] inline-flex items-center gap-2 whitespace-nowrap cursor-pointer"
                 >
-                  {pollingPaused ? <Play className="w-4 h-4" /> : <Pause className="w-4 h-4" />}
-                  <span>{pollingPaused ? 'Resume' : 'Pause'}</span>
+                  <BarChart3 className="w-4 h-4 text-blue-400" />
+                  <span>Metrics</span>
                 </button>
                 <button
                   type="button"
@@ -301,12 +299,22 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
       {/* Live Telemetry Grid (only when connected) */}
       {isConnected && (
         <>
-          <section aria-label="Live Server Metrics" className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
+          <section
+            aria-label="Live Server Metrics"
+            className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5"
+          >
             {/* CPU */}
-            <div className="rounded-2xl bg-[#121821] border border-[#1E293B] p-4 flex flex-col justify-between">
-              <div className="flex items-start justify-between gap-2">
-                <div>
-                  <div className="text-xs font-medium text-slate-400">CPU Load</div>
+            <button
+              type="button"
+              onClick={() => onOpenMetrics('cpu')}
+              className="rounded-2xl bg-[#121821] border border-[#1E293B] hover:border-blue-500/50 active:bg-[#161F2C] p-4 flex flex-col justify-between text-left transition-colors cursor-pointer"
+            >
+              <div className="flex items-start justify-between gap-3 w-full">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1 text-xs font-medium text-slate-400">
+                    <span>CPU</span>
+                    <ChevronRight className="w-3.5 h-3.5 text-slate-500" />
+                  </div>
                   <div className="mt-1 text-2xl font-bold font-mono tabular-nums text-[#E6EDF3]">
                     {metrics?.cpuPercent !== null && metrics?.cpuPercent !== undefined
                       ? `${metrics.cpuPercent}%`
@@ -320,21 +328,40 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                   }
                 />
               </div>
-              <div className="mt-3">
+
+              <div className="mt-3 w-full">
                 <MiniSparkline data={cpuHistory} max={100} stroke="#3B82F6" />
               </div>
-              <div className="mt-2 text-xs font-mono tabular-nums text-slate-400 truncate">
-                {metrics
-                  ? `Avg ${metrics.loadAvg.map((n) => n.toFixed(2)).join(' ')} · ${metrics.cpuCores}c`
-                  : 'Waiting for bridge...'}
+
+              <div className="mt-2.5 pt-2.5 border-t border-[#1E293B]/70 w-full flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 text-xs font-mono tabular-nums text-slate-300">
+                {metrics ? (
+                  <>
+                    <span className="text-slate-400">
+                      Load{' '}
+                      <span className="text-slate-200">
+                        {metrics.loadAvg.map((n) => n.toFixed(2)).join(' ')}
+                      </span>
+                    </span>
+                    <span className="text-slate-400">{metrics.cpuCores} cores</span>
+                  </>
+                ) : (
+                  <span className="text-slate-500">Waiting for bridge...</span>
+                )}
               </div>
-            </div>
+            </button>
 
             {/* Memory */}
-            <div className="rounded-2xl bg-[#121821] border border-[#1E293B] p-4 flex flex-col justify-between">
-              <div className="flex items-start justify-between gap-2">
-                <div>
-                  <div className="text-xs font-medium text-slate-400">Memory</div>
+            <button
+              type="button"
+              onClick={() => onOpenMetrics('memory')}
+              className="rounded-2xl bg-[#121821] border border-[#1E293B] hover:border-emerald-500/50 active:bg-[#161F2C] p-4 flex flex-col justify-between text-left transition-colors cursor-pointer"
+            >
+              <div className="flex items-start justify-between gap-3 w-full">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1 text-xs font-medium text-slate-400">
+                    <span>Memory</span>
+                    <ChevronRight className="w-3.5 h-3.5 text-slate-500" />
+                  </div>
                   <div className="mt-1 text-2xl font-bold font-mono tabular-nums text-[#E6EDF3]">
                     {memPct !== null ? `${memPct}%` : '—'}
                   </div>
@@ -344,68 +371,115 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                   colorClass={(memPct ?? 0) > 85 ? 'stroke-amber-500' : 'stroke-emerald-500'}
                 />
               </div>
-              <div className="mt-3">
+
+              <div className="mt-3 w-full">
                 <MiniSparkline data={memHistory} max={100} stroke="#10B981" />
               </div>
-              <div className="mt-2 text-xs font-mono tabular-nums text-slate-400 truncate">
-                {metrics
-                  ? `${formatBytes(metrics.memUsedBytes)} / ${formatBytes(metrics.memTotalBytes)}`
-                  : 'Waiting for bridge...'}
+
+              <div className="mt-2.5 pt-2.5 border-t border-[#1E293B]/70 w-full flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 text-xs font-mono tabular-nums">
+                {metrics ? (
+                  <>
+                    <span className="text-slate-200">
+                      {formatBytes(metrics.memUsedBytes)}{' '}
+                      <span className="text-slate-500">/</span>{' '}
+                      {formatBytes(metrics.memTotalBytes)}
+                    </span>
+                    {metrics.swapTotalBytes > 0 && (
+                      <span className="text-slate-400">
+                        Swap {formatBytes(metrics.swapUsedBytes)}
+                      </span>
+                    )}
+                  </>
+                ) : (
+                  <span className="text-slate-500">Waiting for bridge...</span>
+                )}
               </div>
-            </div>
+            </button>
 
             {/* Network */}
-            <div className="rounded-2xl bg-[#121821] border border-[#1E293B] p-4 flex flex-col justify-between">
-              <div>
-                <div className="text-xs font-medium text-slate-400">Network Rx</div>
-                <div className="mt-1 text-xl font-bold font-mono tabular-nums text-[#E6EDF3] truncate">
-                  {metrics ? formatRate(metrics.netRxRateBps) : '—'}
+            <button
+              type="button"
+              onClick={() => onOpenMetrics('network')}
+              className="rounded-2xl bg-[#121821] border border-[#1E293B] hover:border-blue-500/50 active:bg-[#161F2C] p-4 flex flex-col justify-between text-left transition-colors cursor-pointer"
+            >
+              <div className="w-full">
+                <div className="flex items-center gap-1 text-xs font-medium text-slate-400">
+                  <span>Network</span>
+                  <ChevronRight className="w-3.5 h-3.5 text-slate-500" />
+                </div>
+                <div className="mt-2 grid grid-cols-2 gap-3">
+                  <div>
+                    <div className="text-[11px] text-slate-500">Download</div>
+                    <div className="mt-0.5 text-base font-bold font-mono tabular-nums text-[#E6EDF3]">
+                      {metrics ? formatRate(metrics.netRxRateBps) : '—'}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[11px] text-slate-500">Upload</div>
+                    <div className="mt-0.5 text-base font-bold font-mono tabular-nums text-[#E6EDF3]">
+                      {metrics ? formatRate(metrics.netTxRateBps) : '—'}
+                    </div>
+                  </div>
                 </div>
               </div>
-              <div className="mt-3 space-y-1 text-xs font-mono tabular-nums">
-                <div className="flex justify-between text-slate-400">
-                  <span>Tx</span>
-                  <span className="text-slate-200">{metrics ? formatRate(metrics.netTxRateBps) : '—'}</span>
-                </div>
-                <div className="flex justify-between text-slate-400">
-                  <span>Total Rx</span>
-                  <span className="text-slate-200">
-                    {metrics ? formatBytes(metrics.netRxBytes) : '—'}
+
+              <div className="mt-3 pt-2.5 border-t border-[#1E293B]/70 w-full flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 text-xs font-mono tabular-nums text-slate-400">
+                <span>
+                  Rx <span className="text-slate-200">{metrics ? formatBytes(metrics.netRxBytes) : '—'}</span>
+                </span>
+                <span>
+                  Tx <span className="text-slate-200">{metrics ? formatBytes(metrics.netTxBytes) : '—'}</span>
+                </span>
+              </div>
+            </button>
+
+            {/* Storage / Disk I/O */}
+            <button
+              type="button"
+              onClick={() => onOpenMetrics('disk')}
+              className="rounded-2xl bg-[#121821] border border-[#1E293B] hover:border-blue-500/50 active:bg-[#161F2C] p-4 flex flex-col justify-between text-left transition-colors cursor-pointer"
+            >
+              <div className="w-full">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1 text-xs font-medium text-slate-400">
+                    <span>Storage &amp; Disk I/O</span>
+                    <ChevronRight className="w-3.5 h-3.5 text-slate-500" />
+                  </div>
+                  <span className="text-xs font-mono tabular-nums text-slate-400">
+                    {metrics ? `${metrics.disks.length} mounts` : '—'}
                   </span>
                 </div>
-              </div>
-            </div>
-
-            {/* Root Storage */}
-            <div className="rounded-2xl bg-[#121821] border border-[#1E293B] p-4 flex flex-col justify-between">
-              <div>
-                <div className="text-xs font-medium text-slate-400">Disks</div>
-                <div className="mt-1 text-2xl font-bold font-mono tabular-nums text-[#E6EDF3]">
-                  {metrics ? metrics.disks.length : '—'}
-                </div>
-              </div>
-              <div className="mt-3 space-y-1 text-xs font-mono tabular-nums">
                 {metrics?.disks[0] ? (
-                  <>
-                    <div className="flex justify-between text-slate-400">
-                      <span className="truncate">{metrics.disks[0].mount}</span>
-                      <span className="text-slate-200">
-                        {Math.round(
-                          (metrics.disks[0].usedBytes / Math.max(metrics.disks[0].totalBytes, 1)) * 100
-                        )}
-                        %
-                      </span>
-                    </div>
-                    <div className="text-slate-400 truncate">
-                      {formatBytes(metrics.disks[0].usedBytes)} /{' '}
-                      {formatBytes(metrics.disks[0].totalBytes)}
-                    </div>
-                  </>
+                  <div className="mt-2 flex items-baseline justify-between gap-2">
+                    <span className="text-2xl font-bold font-mono tabular-nums text-[#E6EDF3]">
+                      {Math.round(
+                        (metrics.disks[0].usedBytes / Math.max(metrics.disks[0].totalBytes, 1)) * 100
+                      )}
+                      %
+                    </span>
+                    <span className="text-xs font-mono text-slate-400 break-all">
+                      {metrics.disks[0].mount}
+                    </span>
+                  </div>
+                ) : (
+                  <div className="mt-2 text-2xl font-bold font-mono tabular-nums text-[#E6EDF3]">
+                    —
+                  </div>
+                )}
+              </div>
+
+              <div className="mt-3 pt-2.5 border-t border-[#1E293B]/70 w-full flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 text-xs font-mono tabular-nums">
+                {metrics?.disks[0] ? (
+                  <span className="text-slate-200">
+                    {formatBytes(metrics.disks[0].usedBytes)}{' '}
+                    <span className="text-slate-500">/</span>{' '}
+                    {formatBytes(metrics.disks[0].totalBytes)}
+                  </span>
                 ) : (
                   <span className="text-slate-500">Reading mounts...</span>
                 )}
               </div>
-            </div>
+            </button>
           </section>
 
           {/* Split: Discovered Plugins + Mounted Disks */}

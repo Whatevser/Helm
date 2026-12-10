@@ -18,6 +18,7 @@ export interface HostConnection {
   port: number;
   username: string;
   password: string;
+  shellUser?: string;
   allowSelfSignedTls?: boolean;
   proxy: HostProxyConfig;
   pinnedPluginIds: string[];
@@ -35,6 +36,7 @@ export interface DiscoveredPlugin {
   url: string;
   order: number;
   keywords: string[];
+  forceRawWebView?: boolean;
 }
 
 export interface DiskMountInfo {
@@ -64,6 +66,56 @@ export interface LiveSystemSnapshot {
   netTxRateBps: number | null;
   failedUnits: string[];
   sampledAt: number;
+}
+
+export type MetricsSectionId = 'all' | 'cpu' | 'memory' | 'disk' | 'network';
+
+export interface TopProcessInfo {
+  pid: string;
+  command: string;
+  cpuPercent: number;
+  memPercent: number;
+}
+
+export interface MetricsInterfaceRate {
+  name: string;
+  rxBps: number;
+  txBps: number;
+}
+
+export interface MetricsDiskRate {
+  device: string;
+  readBps: number;
+  writeBps: number;
+}
+
+export interface DetailedMetricsSample {
+  timestamp: number;
+  cpuTotalPct: number;
+  cpuUserPct: number;
+  cpuSystemPct: number;
+  cpuIowaitPct: number;
+  cpuCores: number;
+  loadAvg: [number, number, number];
+  memTotalBytes: number;
+  memUsedBytes: number;
+  memCachedBytes: number;
+  memBuffersBytes: number;
+  swapTotalBytes: number;
+  swapUsedBytes: number;
+  diskReadBps: number;
+  diskWriteBps: number;
+  diskDevices: MetricsDiskRate[];
+  netRxBps: number;
+  netTxBps: number;
+  netInterfaces: MetricsInterfaceRate[];
+  topProcesses: TopProcessInfo[];
+}
+
+export interface PcpStatusInfo {
+  pmcdActive: boolean;
+  pmloggerActive: boolean;
+  checked: boolean;
 }
 
 export type JournalSeverity = 'crit' | 'err' | 'warning' | 'notice' | 'info';

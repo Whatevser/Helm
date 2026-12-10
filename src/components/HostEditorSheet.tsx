@@ -30,6 +30,7 @@ export const HostConnectionForm: React.FC<HostFormFieldsProps> = ({
   const [port, setPort] = useState(String(initial?.port ?? 9090));
   const [username, setUsername] = useState(initial?.username ?? '');
   const [password, setPassword] = useState(initial?.password ?? '');
+  const [shellUser, setShellUser] = useState(initial?.shellUser ?? '');
   const [showCockpitPass, setShowCockpitPass] = useState(false);
   const [allowSelfSignedTls, setAllowSelfSignedTls] = useState(
     initial?.allowSelfSignedTls ?? false
@@ -63,6 +64,7 @@ export const HostConnectionForm: React.FC<HostFormFieldsProps> = ({
     setPort(String(initial.port));
     setUsername(initial.username);
     setPassword(initial.password);
+    setShellUser(initial.shellUser ?? '');
     setAllowSelfSignedTls(Boolean(initial.allowSelfSignedTls));
     setProxyEnabled(initial.proxy.enabled);
     setProxyUrl(initial.proxy.url);
@@ -89,6 +91,7 @@ export const HostConnectionForm: React.FC<HostFormFieldsProps> = ({
       port: parsedPort,
       username: effectiveCockpitUser,
       password: effectiveCockpitPass,
+      shellUser: shellUser.trim() || undefined,
       allowSelfSignedTls,
       proxy: {
         enabled: proxyEnabled,
@@ -421,6 +424,27 @@ export const HostConnectionForm: React.FC<HostFormFieldsProps> = ({
           </div>
         </div>
       )}
+
+      {/* Optional Non-Root Shell User */}
+      <div className="pt-3 border-t border-[#1E293B] space-y-1.5">
+        <label className="block space-y-1.5">
+          <span className="text-xs font-medium text-slate-300">
+            Shell User (Non-Root, Optional)
+          </span>
+          <input
+            type="text"
+            value={shellUser}
+            onChange={(e) => setShellUser(e.target.value)}
+            autoCapitalize="none"
+            autoCorrect="off"
+            placeholder="Auto-detect non-root Linux user"
+            className="w-full min-h-[44px] px-3.5 rounded-xl bg-[#0B0F14] border border-[#1E293B] text-sm font-mono text-[#E6EDF3] placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500"
+          />
+        </label>
+        <p className="text-[11px] text-slate-500">
+          Keeps Cockpit admin access for plugins while starting the Shell tab as a regular user.
+        </p>
+      </div>
 
       {/* Resolved Endpoint Preview */}
       <div className="rounded-xl bg-[#0B0F14] border border-[#1E293B] p-3 font-mono text-[11px] space-y-1 text-slate-400 break-all">

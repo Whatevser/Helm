@@ -3,6 +3,8 @@ import {
   Activity,
   CheckCircle2,
   ChevronDown,
+  Download,
+  ExternalLink,
   FileText,
   Layers,
   RefreshCw,
@@ -10,17 +12,20 @@ import {
   Server,
   Terminal,
   WifiOff,
+  X,
 } from 'lucide-react';
 import { HostConnectionForm, HostEditorSheet } from './components/HostEditorSheet';
 import { HostSwitcherSheet } from './components/HostSwitcherSheet';
 import { HostsView } from './components/HostsView';
 import { JournalLogsView } from './components/JournalLogsView';
+import { MetricsView } from './components/MetricsView';
 import { OverviewView } from './components/OverviewView';
 import { PluginsView } from './components/PluginsView';
 import { QuickJumpSheet } from './components/QuickJumpSheet';
 import { TerminalView } from './components/TerminalView';
 import {
   authenticateCockpitHost,
+  buildCockpitMetricsPlugin,
   clearNativeBridgeSession,
   CockpitSocketSession,
   discoverCockpitPlugins,
@@ -31,10 +36,16 @@ import {
   saveHostsToVault,
 } from './lib/credentialVault';
 import {
+  openNativeDownloadedFile,
+  PluginDownloadEvent,
+  subscribePluginDownloads,
+} from './lib/pluginRuntime';
+import {
   DiscoveredPlugin,
   HostConnection,
   LiveJournalEntry,
   LiveSystemSnapshot,
+  MetricsSectionId,
   NavTabId,
   SessionDiagnostic,
 } from './types/cockpit';
@@ -68,7 +79,8 @@ export default function App() {
   const [metrics, setMetrics] = useState<LiveSystemSnapshot | null>(null);
   const [cpuHistory, setCpuHistory] = useState<number[]>([]);
   const [memHistory, setMemHistory] = useState<number[]>([]);
-  const [pollingPaused, setPollingPaused] = useState(false);
+  const [metricsOpen, setMetricsOpen] = useState(false);
+  const [metricsSection, setMetricsSection] = useState<MetricsSectionId>('all');
 
   const [journalEntries, setJournalEntries] = useState<LiveJournalEntry[]>([]);
   const [journalLoading, setJournalLoading] = useState(false);
@@ -80,11 +92,13 @@ export default function App() {
   const [editingHost, setEditingHost] = useState<HostConnection | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [wsNotice, setWsNotice] = useState<WsNoticeState>(null);
+  const [downloadNotice, setDownloadNotice] = useState<PluginDownloadEvent | null>(null);
   const [connectNonce, setConnectNonce] = useState(0);
 
   const sessionRef = useRef<CockpitSocketSession | null>(null);
   const retryTimerRef = useRef<number | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
+  const downloadTimerRef = useRef<number | null>(null);
   const connectingRef = useRef(false);
   const hadConnectedRef = useRef(false);
   const authFailedRef = useRef(false);
@@ -131,6 +145,30 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  // Subscribe to native Android file downloads triggered inside Cockpit plugins
+  useEffect(() => {
+    const unsub = subscribePluginDownloads((event) => {
+      if (downloadTimerRef.current !== null) {
+        window.clearTimeout(downloadTimerRef.current);
+        downloadTimerRef.current = null;
+      }
+      setDownloadNotice(event);
+      if (event.status === 'completed' || event.status === 'error') {
+        downloadTimerRef.current = window.setTimeout(() => {
+          downloadTimerRef.current = null;
+          setDownloadNotice((curr) => (curr === event ? null : curr));
+        }, event.status === 'completed' ? 12000 : 8000);
+      }
+    });
+    return () => {
+      unsub();
+      if (downloadTimerRef.current !== null) {
+        window.clearTimeout(downloadTimerRef.current);
+        downloadTimerRef.current = null;
+      }
+    };
   }, []);
 
   const persistHosts = useCallback(async (next: HostConnection[]) => {
@@ -202,6 +240,7 @@ export default function App() {
     setMetrics(null);
     setCpuHistory([]);
     setMemHistory([]);
+    setMetricsOpen(false);
     setPlugins([]);
     setActivePlugin(null);
     setJournalEntries([]);
@@ -440,12 +479,13 @@ export default function App() {
 
   // Poll live metrics every 4 seconds while connected and viewing Overview
   useEffect(() => {
-    if (diagnostic.phase !== 'connected' || pollingPaused || activeTab !== 'overview') return;
+    if (diagnostic.phase !== 'connected' || activeTab !== 'overview' || metricsOpen) return;
     const interval = window.setInterval(() => {
+      if (document.visibilityState === 'hidden') return;
       pollMetricsOnce();
     }, 4000);
     return () => window.clearInterval(interval);
-  }, [diagnostic.phase, pollingPaused, activeTab, pollMetricsOnce]);
+  }, [diagnostic.phase, activeTab, metricsOpen, pollMetricsOnce]);
 
   // Load real journal logs whenever entering Logs tab or changing priority
   useEffect(() => {
@@ -523,6 +563,7 @@ export default function App() {
   };
 
   const openPlugin = (plugin: DiscoveredPlugin) => {
+    setMetricsOpen(false);
     setActivePlugin(plugin);
     setActiveTab('plugins');
   };
@@ -560,7 +601,10 @@ export default function App() {
     );
   }
 
-  const pageTitle = NAV_ITEMS.find((n) => n.id === activeTab)?.label ?? 'Overview';
+  const pageTitle =
+    activeTab === 'overview' && metricsOpen
+      ? 'Metrics & History'
+      : NAV_ITEMS.find((n) => n.id === activeTab)?.label ?? 'Overview';
 
   return (
     <div className="min-h-dvh flex bg-[#0B0F14] text-[#E6EDF3]">
@@ -602,6 +646,7 @@ export default function App() {
                 type="button"
                 onClick={() => {
                   if (item.id !== 'plugins') setActivePlugin(null);
+                  setMetricsOpen(false);
                   setActiveTab(item.id);
                 }}
                 className={`w-full min-h-[44px] px-3.5 py-2.5 rounded-xl flex items-center gap-3 text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
@@ -667,28 +712,47 @@ export default function App() {
         </header>
 
         <main className="flex-1 w-full max-w-7xl mx-auto px-4 lg:px-8 pt-5 pb-24 lg:pb-10">
-          {activeTab === 'overview' && (
-            <OverviewView
-              host={activeHost}
-              diagnostic={diagnostic}
-              metrics={metrics}
-              cpuHistory={cpuHistory}
-              memHistory={memHistory}
-              plugins={plugins}
-              pollingPaused={pollingPaused}
-              onTogglePolling={() => setPollingPaused((p) => !p)}
-              onRefreshNow={pollMetricsOnce}
-              onReconnect={() => setConnectNonce((n) => n + 1)}
-              onEditHost={() => {
-                setEditingHost(activeHost);
-                setEditorOpen(true);
-              }}
-              onOpenPlugin={openPlugin}
-              onToggleWebView={handleToggleWebViewPlugin}
-              onOpenTab={setActiveTab}
-              onPowerAction={handlePowerAction}
-            />
-          )}
+          {activeTab === 'overview' &&
+            (metricsOpen ? (
+              <MetricsView
+                host={activeHost}
+                phase={diagnostic.phase}
+                session={sessionRef.current}
+                disks={metrics?.disks ?? []}
+                initialSection={metricsSection}
+                onBack={() => setMetricsOpen(false)}
+                onOpenCockpitMetrics={() => {
+                  setMetricsOpen(false);
+                  openPlugin(buildCockpitMetricsPlugin(activeHost, plugins));
+                }}
+              />
+            ) : (
+              <OverviewView
+                host={activeHost}
+                diagnostic={diagnostic}
+                metrics={metrics}
+                cpuHistory={cpuHistory}
+                memHistory={memHistory}
+                plugins={plugins}
+                onRefreshNow={pollMetricsOnce}
+                onReconnect={() => setConnectNonce((n) => n + 1)}
+                onEditHost={() => {
+                  setEditingHost(activeHost);
+                  setEditorOpen(true);
+                }}
+                onOpenMetrics={(section) => {
+                  setMetricsSection(section);
+                  setMetricsOpen(true);
+                }}
+                onOpenPlugin={openPlugin}
+                onToggleWebView={handleToggleWebViewPlugin}
+                onOpenTab={(tab) => {
+                  setMetricsOpen(false);
+                  setActiveTab(tab);
+                }}
+                onPowerAction={handlePowerAction}
+              />
+            ))}
 
           {activeTab === 'plugins' && (
             <PluginsView
@@ -767,6 +831,7 @@ export default function App() {
                   type="button"
                   onClick={() => {
                     if (item.id !== 'plugins') setActivePlugin(null);
+                    setMetricsOpen(false);
                     setActiveTab(item.id);
                   }}
                   className={`min-h-[48px] flex flex-col items-center justify-center gap-1 transition-colors cursor-pointer ${
@@ -849,6 +914,71 @@ export default function App() {
               <span>Retry</span>
             </button>
           )}
+        </div>
+      )}
+
+      {/* In-App File Download Notification Banner (visible even over full-screen Live WebView plugins) */}
+      {downloadNotice && (
+        <div
+          role="status"
+          aria-live="polite"
+          className={`fixed top-1.5 inset-x-3 sm:left-auto sm:right-4 sm:w-auto z-[61] max-w-md mx-auto sm:mx-0 px-3.5 py-2 rounded-xl border shadow-xl backdrop-blur-md flex items-center justify-between gap-2.5 text-xs font-medium ${
+            downloadNotice.status === 'error'
+              ? 'bg-[#1D1014]/95 border-rose-500/50 text-rose-200'
+              : downloadNotice.status === 'completed'
+              ? 'bg-[#0F1E18]/95 border-emerald-500/50 text-emerald-100'
+              : 'bg-[#101827]/95 border-blue-500/50 text-blue-100'
+          }`}
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            {downloadNotice.status === 'completed' ? (
+              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+            ) : (
+              <Download
+                className={`w-4 h-4 shrink-0 ${
+                  downloadNotice.status === 'error'
+                    ? 'text-rose-400'
+                    : 'text-blue-400 animate-pulse'
+                }`}
+              />
+            )}
+            <span className="truncate">
+              {downloadNotice.status === 'started'
+                ? `Downloading ${downloadNotice.filename}...`
+                : downloadNotice.status === 'completed'
+                ? `Saved to Downloads: ${downloadNotice.filename}`
+                : `Download failed: ${downloadNotice.error || downloadNotice.filename}`}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            {downloadNotice.status === 'completed' && downloadNotice.contentUri && (
+              <button
+                type="button"
+                onClick={() => {
+                  const opened = openNativeDownloadedFile(
+                    downloadNotice.contentUri!,
+                    downloadNotice.mimeType
+                  );
+                  if (!opened) {
+                    showToast('Saved in Android Downloads folder');
+                  }
+                }}
+                className="min-h-[30px] px-2.5 rounded-lg bg-emerald-500/20 border border-emerald-500/45 text-emerald-100 hover:bg-emerald-500/30 inline-flex items-center gap-1 cursor-pointer"
+              >
+                <ExternalLink className="w-3 h-3" />
+                <span>Open</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setDownloadNotice(null)}
+              aria-label="Dismiss download notification"
+              className="min-h-[30px] min-w-[30px] rounded-lg hover:bg-white/10 flex items-center justify-center cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
         </div>
       )}
 

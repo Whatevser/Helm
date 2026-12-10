@@ -70,6 +70,7 @@ jobs:
           cp android-native/CockpitLoopbackProxy.java android/app/src/main/java/dev/helm/cockpit/CockpitLoopbackProxy.java
           cp android-native/MainActivity.java android/app/src/main/java/dev/helm/cockpit/MainActivity.java
           cp android-native/helm-semantic-bridge.js android/app/src/main/assets/helm-semantic-bridge.js
+          cp android-native/helm-download-bridge.js android/app/src/main/assets/helm-download-bridge.js
           cp android-native/helm-mobile-fallback.css android/app/src/main/assets/helm-mobile-fallback.css
 
           node -e '
