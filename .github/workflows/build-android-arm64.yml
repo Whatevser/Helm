@@ -3,6 +3,10 @@ name: Build Android ARM64 APK
 on:
   push:
     branches: [main, master]
+    paths-ignore:
+      - '**/*.md'
+      - 'LICENSE'
+      - '.gitignore'
   workflow_dispatch:
 
 permissions:
@@ -25,6 +29,16 @@ jobs:
         with:
           distribution: 'temurin'
           java-version: '21'
+
+      - name: Cache Gradle dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-android-${{ runner.os }}-${{ hashFiles('package.json', '.github/workflows/build-android-arm64.yml') }}
+          restore-keys: |
+            gradle-android-${{ runner.os }}-
 
       - name: Install dependencies and build web bundle
         run: |
@@ -245,10 +259,22 @@ jobs:
             yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
           fi
           chmod +x gradlew
-          set +e
-          ./gradlew assembleRelease --no-daemon --stacktrace 2>&1 | tee /tmp/gradle-build.log
-          GRADLE_RC=${PIPESTATUS[0]}
-          set -e
+          GRADLE_RC=1
+          for ATTEMPT in 1 2; do
+            set +e
+            ./gradlew assembleRelease --no-daemon --stacktrace 2>&1 | tee /tmp/gradle-build.log
+            GRADLE_RC=${PIPESTATUS[0]}
+            set -e
+            if [ "$GRADLE_RC" -eq 0 ]; then
+              break
+            fi
+            if [ "$ATTEMPT" -eq 1 ] && grep -Eq 'Could not get resource|ResourceException|Connection reset|Read timed out|UnknownHostException|ConnectException|status code (429|500|502|503|504)' /tmp/gradle-build.log; then
+              echo "::warning::Transient Gradle/Maven network error on attempt 1; retrying in 10s..."
+              sleep 10
+              continue
+            fi
+            break
+          done
           if [ "$GRADLE_RC" -ne 0 ]; then
             node -e '
               const fs = require("fs");
