@@ -31,7 +31,14 @@ import {
   clearNativeBridgeSession,
   CockpitSocketSession,
   discoverCockpitPlugins,
-  setNativeKeepAlive,
+  getActiveAndroidBridge,
+  getNativePersistentSessionState,
+  isAndroidBatteryUnrestricted,
+  NativePersistentSessionState,
+  probeNativePersistentSession,
+  requestAndroidBatteryUnrestricted,
+  setNativeDownloadKeepAlive,
+  subscribeNativeLifecycle,
 } from './lib/cockpitClient';
 import {
   clearLegacyDemoStorage,
@@ -100,8 +107,14 @@ export default function App() {
   const [downloads, setDownloads] = useState<DownloadItem[]>([]);
   const [downloadsOpen, setDownloadsOpen] = useState(false);
   const [shellMounted, setShellMounted] = useState(false);
-  const [shellActive, setShellActive] = useState(false);
   const [connectNonce, setConnectNonce] = useState(0);
+  const [batteryUnrestricted, setBatteryUnrestricted] = useState<boolean | null>(() =>
+    isAndroidBatteryUnrestricted()
+  );
+  const [nativeSessionState, setNativeSessionState] = useState<NativePersistentSessionState | null>(
+    () => getNativePersistentSessionState()
+  );
+  const isNativeAndroid = useMemo(() => Boolean(getActiveAndroidBridge()), []);
 
   const sessionRef = useRef<CockpitSocketSession | null>(null);
   const retryTimerRef = useRef<number | null>(null);
@@ -112,6 +125,7 @@ export default function App() {
   const reconnectAttemptRef = useRef(0);
   const pluginsCountRef = useRef(0);
   const triggerReconnectRef = useRef<(() => void) | null>(null);
+  const handleResumeRef = useRef<(() => void) | null>(null);
 
   const activeHost = useMemo(
     () => hosts.find((h) => h.id === activeHostId) ?? hosts[0] ?? null,
@@ -205,10 +219,38 @@ export default function App() {
 
   useEffect(() => {
     setShellMounted(false);
-    setShellActive(false);
   }, [activeHost?.id]);
 
-  // Route Android notification taps (Shell preview -> Shell tab, Downloads -> Downloads sheet)
+  const refreshNativeStatus = useCallback(() => {
+    setBatteryUnrestricted(isAndroidBatteryUnrestricted());
+    setNativeSessionState(getNativePersistentSessionState());
+  }, []);
+
+  // Subscribe to native Android Activity resume and real upstream persistent session events
+  useEffect(() => {
+    return subscribeNativeLifecycle({
+      onResumed: () => {
+        refreshNativeStatus();
+        handleResumeRef.current?.();
+      },
+      onSessionState: (ev) => {
+        setNativeSessionState(getNativePersistentSessionState() ?? {
+          state: ev.state,
+          hostLabel: ev.hostLabel,
+          clientAttached: false,
+          lastInboundAgoMs: -1,
+          reason: ev.reason,
+        });
+        if (ev.state === 'disconnected') {
+          sessionRef.current?.handleNativeUpstreamDropped(
+            ev.reason || 'Cockpit connection lost'
+          );
+        }
+      },
+    });
+  }, [refreshNativeStatus]);
+
+  // Route Android notification taps (Shell preview -> Shell tab, Downloads -> Downloads sheet, Disconnected -> Reconnect)
   useEffect(() => {
     return subscribeNotificationTaps((target) => {
       if (target === 'terminal') {
@@ -220,30 +262,28 @@ export default function App() {
         setActiveTab('terminal');
       } else if (target === 'downloads') {
         setDownloadsOpen(true);
+      } else if (target === 'reconnect') {
+        setActivePlugin(null);
+        closeNativePlugin();
+        handleResumeRef.current?.();
       }
     });
   }, []);
 
-  // Keep Android foreground keep-alive service active while connected, running a Shell, or downloading
+  // Keep foreground service active during file transfers; Cockpit session keep-alive
+  // is driven directly by the native persistent WebSocket socket state.
   const hasActiveDownload = useMemo(
     () => downloads.some((d) => d.status === 'started' || d.status === 'progress'),
     [downloads]
   );
 
   useEffect(() => {
-    const keepAlive =
-      (Boolean(activeHost) &&
-        (diagnostic.phase === 'connected' ||
-          diagnostic.phase === 'opening-socket' ||
-          wsNotice?.kind === 'reconnecting')) ||
-      hasActiveDownload ||
-      shellActive;
-    setNativeKeepAlive(keepAlive, activeHost?.label || 'Cockpit');
-  }, [activeHost, diagnostic.phase, wsNotice, hasActiveDownload, shellActive]);
+    setNativeDownloadKeepAlive(hasActiveDownload, activeHost?.label || 'Cockpit');
+  }, [hasActiveDownload, activeHost?.label]);
 
   useEffect(() => {
     return () => {
-      setNativeKeepAlive(false);
+      setNativeDownloadKeepAlive(false);
     };
   }, []);
 
@@ -428,6 +468,7 @@ export default function App() {
           onClose: (reason, wasManual) => {
             if (cancelled || wasManual || sessionRef.current !== sock) return;
             sessionRef.current = null;
+            refreshNativeStatus();
             setDiagnostic((prev) =>
               prev.phase === 'connected'
                 ? {
@@ -438,6 +479,12 @@ export default function App() {
                   }
                 : prev
             );
+            // If disconnected while backgrounded, keep truthful disconnected state and reconnect on open
+            if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+              clearRetryTimer();
+              setWsNotice(null);
+              return;
+            }
             if (hadConnectedRef.current && !authFailedRef.current) {
               scheduleAutoReconnect(reason || 'WebSocket connection lost');
             }
@@ -509,8 +556,12 @@ export default function App() {
           errorDetail: msg,
         });
         if (isAutoReconnect || hadConnectedRef.current) {
-          scheduleAutoReconnect(msg);
+          if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
+            scheduleAutoReconnect(msg);
+          }
         }
+      } finally {
+        refreshNativeStatus();
       }
     };
 
@@ -523,15 +574,48 @@ export default function App() {
     const handleResumeOrOnline = () => {
       if (cancelled) return;
       if (document.visibilityState === 'hidden') return;
+      refreshNativeStatus();
+      const host = activeHostRef.current;
       const sock = sessionRef.current;
+
+      // Case 1: WebView socket detached while backgrounded, but native upstream Cockpit session stayed alive
+      if (sock?.isDetachedNativeAlive() && host) {
+        void sock.reattachIfDetached(host).then((reattached) => {
+          if (cancelled) return;
+          refreshNativeStatus();
+          if (reattached) {
+            void pollMetricsOnce();
+          } else if (hadConnectedRef.current && !authFailedRef.current && !connectingRef.current) {
+            triggerReconnectRef.current?.();
+          }
+        });
+        return;
+      }
+
+      // Case 2: WebView socket still appears open — verify native upstream didn't drop while backgrounded
       if (sock?.isOpen()) {
-        // Probe immediately after screen wake / network change to catch dead WireGuard sockets
+        const nativeState = getNativePersistentSessionState();
+        if (nativeState && nativeState.state === 'disconnected') {
+          sock.handleNativeUpstreamDropped(
+            nativeState.reason || 'Cockpit connection lost while in background'
+          );
+          if (hadConnectedRef.current && !authFailedRef.current && !connectingRef.current) {
+            triggerReconnectRef.current?.();
+          }
+          return;
+        }
+        probeNativePersistentSession();
         sock.sendPingNow();
-      } else if (hadConnectedRef.current && !authFailedRef.current && !connectingRef.current) {
+        return;
+      }
+
+      // Case 3: Session dropped in background -> reconnect immediately on open
+      if (hadConnectedRef.current && !authFailedRef.current && !connectingRef.current) {
         triggerReconnectRef.current?.();
       }
     };
 
+    handleResumeRef.current = handleResumeOrOnline;
     document.addEventListener('visibilitychange', handleResumeOrOnline);
     window.addEventListener('online', handleResumeOrOnline);
 
@@ -539,6 +623,7 @@ export default function App() {
 
     return () => {
       cancelled = true;
+      handleResumeRef.current = null;
       document.removeEventListener('visibilitychange', handleResumeOrOnline);
       window.removeEventListener('online', handleResumeOrOnline);
       clearRetryTimer();
@@ -551,7 +636,7 @@ export default function App() {
       sessionRef.current?.close();
       sessionRef.current = null;
     };
-  }, [activeHost?.id, connectNonce, pollMetricsOnce]);
+  }, [activeHost?.id, connectNonce, pollMetricsOnce, refreshNativeStatus]);
 
   // Poll live metrics every 4 seconds while connected and viewing Overview
   useEffect(() => {
@@ -881,10 +966,8 @@ export default function App() {
                   );
                   void persistHosts(next);
                 }}
-                onShellActiveChange={setShellActive}
                 onCloseShell={() => {
                   setShellMounted(false);
-                  setShellActive(false);
                   setActiveTab('overview');
                 }}
               />
@@ -896,6 +979,12 @@ export default function App() {
               hosts={hosts}
               activeHostId={activeHost.id}
               phase={diagnostic.phase}
+              isNativeAndroid={isNativeAndroid}
+              batteryUnrestricted={batteryUnrestricted}
+              nativeSessionState={nativeSessionState}
+              onRequestBatteryUnrestricted={() => {
+                requestAndroidBatteryUnrestricted();
+              }}
               onSelectHost={(id) => {
                 setActiveHostId(id);
                 setActiveTab('overview');

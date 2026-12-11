@@ -1,6 +1,7 @@
 package dev.helm.cockpit;
 
 import android.os.Build;
+import android.util.Base64;
 import java.io.BufferedInputStream;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -17,8 +18,10 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.security.cert.X509Certificate;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -35,6 +38,7 @@ import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509TrustManager;
+import org.json.JSONObject;
 
 /**
  * Local-only (127.0.0.1) HTTP/1.1 & WebSocket loopback bridge for Cockpit.
@@ -42,10 +46,26 @@ import javax.net.ssl.X509TrustManager;
  * Translates requests from Helm's Capacitor WebView (http://localhost) into
  * genuine same-origin requests against cockpit-ws so direct HTTP/HTTPS WireGuard
  * and Basic-Auth proxied servers work without editing /etc/cockpit/cockpit.conf.
+ *
+ * Also owns a decoupled persistent native WebSocket session for /cockpit/socket
+ * so backgrounding Android's WebView does not sever the upstream Cockpit session.
  */
 public class CockpitLoopbackProxy {
+    public interface SessionStateListener {
+        void onSessionStateChanged(String state, String hostLabel, String reason);
+    }
+
+    public static final String STATE_IDLE = "idle";
+    public static final String STATE_CONNECTED = "connected";
+    public static final String STATE_DISCONNECTED = "disconnected";
+
     private static final int CONNECT_TIMEOUT_MS = 10000;
     private static final int HTTP_READ_TIMEOUT_MS = 20000;
+    private static final String WS_ACCEPT_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    private static final int MAX_WS_MESSAGE_BYTES = 8 * 1024 * 1024;
+    private static final int MAX_CLIENT_QUEUE_BYTES = 512 * 1024;
+    private static final long WATCHDOG_PROBE_IDLE_MS = 15000L;
+    private static final long WATCHDOG_DEAD_IDLE_MS = 27000L;
 
     private final String bridgeToken;
     private final String semanticBridgeJs;
@@ -60,6 +80,14 @@ public class CockpitLoopbackProxy {
 
     private volatile TargetConfig target = null;
     private volatile String lastUpstreamError = "";
+    private volatile String activeHostLabel = "Cockpit";
+    private volatile SessionStateListener sessionStateListener = null;
+
+    private final Object persistentLock = new Object();
+    private volatile PersistentCockpitSession activePersistentSession = null;
+    private volatile String persistentState = STATE_IDLE;
+    private volatile String persistentDisconnectReason = "";
+    private volatile long lastPersistentInboundMs = 0L;
 
     private static final class TargetConfig {
         final String scheme;
@@ -150,6 +178,7 @@ public class CockpitLoopbackProxy {
 
     public synchronized void stop() {
         running = false;
+        closePersistentSession(true, "");
         if (serverSocket != null) {
             try {
                 serverSocket.close();
@@ -158,6 +187,10 @@ public class CockpitLoopbackProxy {
             serverSocket = null;
         }
         executor.shutdownNow();
+    }
+
+    public boolean isRunning() {
+        return running && localPort > 0;
     }
 
     public int getPort() {
@@ -176,7 +209,81 @@ public class CockpitLoopbackProxy {
         return lastUpstreamError != null ? lastUpstreamError : "";
     }
 
+    public void setSessionStateListener(SessionStateListener listener) {
+        this.sessionStateListener = listener;
+    }
+
+    public void setActiveHostLabel(String label) {
+        if (label != null && !label.trim().isEmpty()) {
+            this.activeHostLabel = label.trim();
+        }
+    }
+
+    public String getActiveHostLabel() {
+        return activeHostLabel != null ? activeHostLabel : "Cockpit";
+    }
+
+    public void probePersistentSessionNow() {
+        PersistentCockpitSession session = activePersistentSession;
+        if (session != null && session.isUpstreamAlive()) {
+            session.sendNativeProbeAsync();
+        }
+    }
+
+    public String getPersistentSessionStateJson() {
+        try {
+            PersistentCockpitSession session = activePersistentSession;
+            boolean alive = session != null && session.isUpstreamAlive();
+            String state = alive ? STATE_CONNECTED : persistentState;
+            boolean clientAttached = alive && session.isClientAttached();
+            long lastMs = alive ? session.getLastUpstreamInboundMs() : lastPersistentInboundMs;
+            long agoMs = lastMs > 0 ? Math.max(0L, System.currentTimeMillis() - lastMs) : -1L;
+
+            JSONObject obj = new JSONObject();
+            obj.put("state", state);
+            obj.put("hostLabel", getActiveHostLabel());
+            obj.put("clientAttached", clientAttached);
+            obj.put("lastInboundAgoMs", agoMs);
+            obj.put("reason", persistentDisconnectReason != null ? persistentDisconnectReason : "");
+            return obj.toString();
+        } catch (Exception e) {
+            return "{\"state\":\"idle\",\"hostLabel\":\"Cockpit\",\"clientAttached\":false,\"lastInboundAgoMs\":-1,\"reason\":\"\"}";
+        }
+    }
+
+    public void closePersistentSession(boolean resetToIdle, String reason) {
+        PersistentCockpitSession prev;
+        synchronized (persistentLock) {
+            prev = activePersistentSession;
+            activePersistentSession = null;
+            if (resetToIdle) {
+                persistentState = STATE_IDLE;
+                persistentDisconnectReason = "";
+            } else if (!STATE_IDLE.equals(persistentState)) {
+                persistentState = STATE_DISCONNECTED;
+                persistentDisconnectReason = reason != null ? reason : "Connection lost";
+            }
+        }
+        if (prev != null) {
+            prev.shutdownUpstream(resetToIdle, reason);
+        }
+        if (resetToIdle) {
+            notifySessionState(STATE_IDLE, getActiveHostLabel(), "");
+        }
+    }
+
+    private void notifySessionState(String state, String hostLabel, String reason) {
+        SessionStateListener listener = this.sessionStateListener;
+        if (listener != null) {
+            try {
+                listener.onSessionStateChanged(state, hostLabel, reason != null ? reason : "");
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
     public synchronized void clearSession() {
+        closePersistentSession(true, "");
         cookieJar.clear();
         lastUpstreamError = "";
     }
@@ -283,6 +390,7 @@ public class CockpitLoopbackProxy {
                     || !prev.basePath.equals(next.basePath)
                     || proxyChanged;
             if (hostChanged) {
+                closePersistentSession(true, "");
                 cookieJar.clear();
             }
 
@@ -393,9 +501,11 @@ public class CockpitLoopbackProxy {
                 return;
             }
 
-            // Strip optional _helm_tok and _helm_raw query parameters while verifying local authorization
+            // Strip internal Helm query parameters while verifying local authorization
             String queryToken = null;
             boolean skipSemanticBridge = false;
+            boolean persistWebSocket = false;
+            boolean resumePersistentWebSocket = false;
             String cleanTarget = rawTarget;
             int qIdx = rawTarget.indexOf('?');
             if (qIdx >= 0) {
@@ -408,6 +518,10 @@ public class CockpitLoopbackProxy {
                         queryToken = p.substring("_helm_tok=".length());
                     } else if (p.equals("_helm_raw=1") || p.equals("_helm_raw=true")) {
                         skipSemanticBridge = true;
+                    } else if (p.equals("_helm_persist=1") || p.equals("_helm_persist=true")) {
+                        persistWebSocket = true;
+                    } else if (p.equals("_helm_resume=1") || p.equals("_helm_resume=true")) {
+                        resumePersistentWebSocket = true;
                     } else if (!p.isEmpty()) {
                         if (rebuilt.length() > 0) rebuilt.append('&');
                         rebuilt.append(p);
@@ -466,6 +580,23 @@ public class CockpitLoopbackProxy {
 
             boolean isWebSocket = "websocket".equalsIgnoreCase(headerMap.get("upgrade"));
             boolean shouldSetBridgeCookie = queryToken != null && tokenMatches(queryToken) && !isWebSocket;
+
+            if (isWebSocket && (persistWebSocket || resumePersistentWebSocket)) {
+                handlePersistentWebSocket(
+                        client,
+                        clientIn,
+                        clientOut,
+                        cfg,
+                        method,
+                        upstreamPath,
+                        httpVersion,
+                        rawHeaders,
+                        headerMap,
+                        corsOrigin,
+                        resumePersistentWebSocket
+                );
+                return;
+            }
 
             Socket upstream;
             try {
@@ -1077,19 +1208,142 @@ public class CockpitLoopbackProxy {
         clientOut.flush();
     }
 
-    private void handleWebSocketTunnel(
-            Socket client,
-            BufferedInputStream clientIn,
-            OutputStream clientOut,
-            Socket upstream,
+    private static final class WsFrame {
+        final boolean fin;
+        final int opcode;
+        final byte[] payload;
+
+        WsFrame(boolean fin, int opcode, byte[] payload) {
+            this.fin = fin;
+            this.opcode = opcode;
+            this.payload = payload;
+        }
+    }
+
+    private static WsFrame readWsFrame(InputStream in) throws IOException {
+        int b0 = in.read();
+        if (b0 == -1) return null;
+        int b1 = in.read();
+        if (b1 == -1) return null;
+
+        boolean fin = (b0 & 0x80) != 0;
+        int opcode = b0 & 0x0F;
+        boolean masked = (b1 & 0x80) != 0;
+        int len7 = b1 & 0x7F;
+
+        long payloadLen;
+        if (len7 < 126) {
+            payloadLen = len7;
+        } else if (len7 == 126) {
+            int h0 = in.read();
+            int h1 = in.read();
+            if (h0 == -1 || h1 == -1) return null;
+            payloadLen = ((h0 & 0xFF) << 8) | (h1 & 0xFF);
+        } else {
+            payloadLen = 0L;
+            for (int i = 0; i < 8; i++) {
+                int bi = in.read();
+                if (bi == -1) return null;
+                payloadLen = (payloadLen << 8) | (bi & 0xFFL);
+            }
+        }
+
+        if (payloadLen < 0 || payloadLen > MAX_WS_MESSAGE_BYTES) {
+            throw new IOException("WebSocket frame too large: " + payloadLen);
+        }
+
+        byte[] mask = null;
+        if (masked) {
+            mask = new byte[4];
+            if (!readExactBytesStatic(in, mask, 0, 4)) return null;
+        }
+
+        int len = (int) payloadLen;
+        byte[] payload = new byte[len];
+        if (len > 0 && !readExactBytesStatic(in, payload, 0, len)) {
+            return null;
+        }
+        if (masked) {
+            for (int i = 0; i < len; i++) {
+                payload[i] = (byte) (payload[i] ^ mask[i & 3]);
+            }
+        }
+        return new WsFrame(fin, opcode, payload);
+    }
+
+    private static void writeWsFrame(
+            OutputStream out,
+            int opcode,
+            byte[] payload,
+            boolean masked,
+            SecureRandom rng
+    ) throws IOException {
+        byte[] data = payload != null ? payload : new byte[0];
+        int len = data.length;
+        int maskBit = masked ? 0x80 : 0x00;
+
+        ByteArrayOutputStream header = new ByteArrayOutputStream(14);
+        header.write(0x80 | (opcode & 0x0F));
+        if (len < 126) {
+            header.write(maskBit | len);
+        } else if (len <= 65535) {
+            header.write(maskBit | 126);
+            header.write((len >>> 8) & 0xFF);
+            header.write(len & 0xFF);
+        } else {
+            header.write(maskBit | 127);
+            long l = len;
+            for (int i = 7; i >= 0; i--) {
+                header.write((int) ((l >>> (i * 8)) & 0xFF));
+            }
+        }
+
+        byte[] maskKey = null;
+        if (masked) {
+            maskKey = new byte[4];
+            rng.nextBytes(maskKey);
+            header.write(maskKey);
+        }
+
+        out.write(header.toByteArray());
+        if (len > 0) {
+            if (!masked) {
+                out.write(data);
+            } else {
+                byte[] copy = new byte[len];
+                for (int i = 0; i < len; i++) {
+                    copy[i] = (byte) (data[i] ^ maskKey[i & 3]);
+                }
+                out.write(copy);
+            }
+        }
+        out.flush();
+    }
+
+    private static boolean readExactBytesStatic(InputStream in, byte[] dest, int offset, int count) throws IOException {
+        int readTotal = 0;
+        while (readTotal < count) {
+            int n = in.read(dest, offset + readTotal, count - readTotal);
+            if (n == -1) return false;
+            readTotal += n;
+        }
+        return true;
+    }
+
+    private String computeWebSocketAcceptKey(String secKey) throws Exception {
+        MessageDigest sha1 = MessageDigest.getInstance("SHA-1");
+        byte[] digest = sha1.digest((secKey.trim() + WS_ACCEPT_GUID).getBytes(StandardCharsets.ISO_8859_1));
+        return Base64.encodeToString(digest, Base64.NO_WRAP);
+    }
+
+    private String buildUpstreamWsUpgradeRequest(
             TargetConfig cfg,
             String method,
             String upstreamPath,
             String httpVersion,
             List<String[]> rawHeaders,
-            Map<String, String> headerMap,
-            String corsOrigin
-    ) throws IOException {
+            Map<String, String> headerMap
+    ) {
         StringBuilder outReq = new StringBuilder();
         outReq.append(method).append(' ').append(upstreamPath).append(' ').append(httpVersion).append("\r\n");
         outReq.append("Host: ").append(cfg.hostHeader).append("\r\n");
@@ -1123,9 +1377,737 @@ public class CockpitLoopbackProxy {
             outReq.append("Cookie: ").append(mergedCookie).append("\r\n");
         }
         outReq.append("\r\n");
+        return outReq.toString();
+    }
 
+    private void handlePersistentWebSocket(
+            Socket client,
+            BufferedInputStream clientIn,
+            OutputStream clientOut,
+            TargetConfig cfg,
+            String method,
+            String upstreamPath,
+            String httpVersion,
+            List<String[]> rawHeaders,
+            Map<String, String> headerMap,
+            String corsOrigin,
+            boolean resumeOnly
+    ) {
+        if (resumeOnly) {
+            PersistentCockpitSession existing;
+            synchronized (persistentLock) {
+                existing = activePersistentSession;
+            }
+            if (existing == null || !existing.isUpstreamAlive() || !existing.matchesTarget(cfg)) {
+                try {
+                    writeSimpleResponse(clientOut, 410, "Gone", "Persistent session is no longer active", corsOrigin);
+                } catch (IOException ignored) {
+                }
+                try {
+                    client.close();
+                } catch (IOException ignored) {
+                }
+                return;
+            }
+
+            try {
+                String secKey = headerMap.get("sec-websocket-key");
+                if (secKey == null || secKey.trim().isEmpty()) {
+                    writeSimpleResponse(clientOut, 400, "Bad Request", "Missing Sec-WebSocket-Key", corsOrigin);
+                    client.close();
+                    return;
+                }
+                String accept = computeWebSocketAcceptKey(secKey);
+                StringBuilder resp = new StringBuilder();
+                resp.append("HTTP/1.1 101 Switching Protocols\r\n");
+                resp.append("Upgrade: websocket\r\n");
+                resp.append("Connection: Upgrade\r\n");
+                resp.append("Sec-WebSocket-Accept: ").append(accept).append("\r\n");
+                String reqProto = headerMap.get("sec-websocket-protocol");
+                if (reqProto != null && reqProto.toLowerCase(Locale.US).contains("cockpit1")) {
+                    resp.append("Sec-WebSocket-Protocol: cockpit1\r\n");
+                }
+                resp.append("\r\n");
+                clientOut.write(resp.toString().getBytes(StandardCharsets.ISO_8859_1));
+                clientOut.flush();
+
+                configureSocketForTunnel(client);
+                existing.attachClient(client, clientIn, clientOut, true);
+            } catch (Exception e) {
+                try {
+                    client.close();
+                } catch (IOException ignored) {
+                }
+            }
+            return;
+        }
+
+        // Fresh persistent session: tear down any prior persistent upstream session first
+        closePersistentSession(true, "");
+
+        Socket upstream = null;
+        try {
+            upstream = openUpstreamSocket(cfg);
+            OutputStream upOut = upstream.getOutputStream();
+            String reqStr = buildUpstreamWsUpgradeRequest(cfg, method, upstreamPath, httpVersion, rawHeaders, headerMap);
+            upOut.write(reqStr.getBytes(StandardCharsets.ISO_8859_1));
+            upOut.flush();
+
+            BufferedInputStream upIn = new BufferedInputStream(upstream.getInputStream());
+            String statusLine = readLine(upIn);
+            if (statusLine == null || statusLine.isEmpty()) {
+                lastUpstreamError = "Upstream closed during WebSocket handshake";
+                writeSimpleResponse(clientOut, 502, "Bad Gateway", lastUpstreamError, corsOrigin);
+                safeClose(upstream);
+                safeClose(client);
+                return;
+            }
+
+            int statusCode = parseStatusCode(statusLine);
+            StringBuilder resp = new StringBuilder();
+            resp.append(statusLine).append("\r\n");
+            String line;
+            while ((line = readLine(upIn)) != null && !line.isEmpty()) {
+                int colon = line.indexOf(':');
+                if (colon > 0) {
+                    String name = line.substring(0, colon).trim();
+                    String val = line.substring(colon + 1).trim();
+                    if (name.equalsIgnoreCase("set-cookie")) {
+                        recordUpstreamSetCookie(val);
+                    }
+                }
+                resp.append(line).append("\r\n");
+            }
+            resp.append("\r\n");
+
+            clientOut.write(resp.toString().getBytes(StandardCharsets.ISO_8859_1));
+            clientOut.flush();
+
+            if (statusCode != 101) {
+                lastUpstreamError = "WebSocket upgrade rejected: " + statusLine;
+                byte[] buf = new byte[4096];
+                int n;
+                while ((n = upIn.read(buf)) != -1) {
+                    clientOut.write(buf, 0, n);
+                }
+                clientOut.flush();
+                safeClose(upstream);
+                safeClose(client);
+                return;
+            }
+
+            configureSocketForTunnel(client);
+            configureSocketForTunnel(upstream);
+
+            PersistentCockpitSession session = new PersistentCockpitSession(
+                    cfg,
+                    getActiveHostLabel(),
+                    upstream,
+                    upIn,
+                    upOut
+            );
+            synchronized (persistentLock) {
+                activePersistentSession = session;
+                persistentState = STATE_CONNECTED;
+                persistentDisconnectReason = "";
+                lastPersistentInboundMs = System.currentTimeMillis();
+            }
+            notifySessionState(STATE_CONNECTED, session.hostLabel, "");
+            session.startWithInitialClient(client, clientIn, clientOut);
+        } catch (Exception e) {
+            String errText = e.getClass().getSimpleName() + ": " + (e.getMessage() != null ? e.getMessage() : "Connection failed");
+            lastUpstreamError = errText;
+            try {
+                writeSimpleResponse(clientOut, 502, "Bad Gateway", errText, corsOrigin);
+            } catch (IOException ignored) {
+            }
+            safeClose(upstream);
+            safeClose(client);
+        }
+    }
+
+    private void configureSocketForTunnel(Socket socket) {
+        try {
+            socket.setSoTimeout(0);
+        } catch (Exception ignored) {
+        }
+        try {
+            socket.setKeepAlive(true);
+            socket.setTcpNoDelay(true);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static void safeClose(Socket socket) {
+        if (socket != null) {
+            try {
+                socket.close();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    /**
+     * Decoupled persistent native Cockpit WebSocket session.
+     *
+     * Owns the upstream TCP/TLS/Forward-Proxy WebSocket independently of Chromium WebView:
+     * - Answers cockpit-ws 5-second {"command":"ping"} control frames natively with {"command":"pong"}
+     *   so NAT, WireGuard, forward proxies, and cockpit-ws stay genuinely alive when WebView freezes.
+     * - Runs a real upstream liveness watchdog (15s probe, 27s timeout) that immediately transitions
+     *   to DISCONNECTED on dead tunnels instead of faking a healthy connection.
+     * - Uses a non-blocking bounded client queue so a frozen WebView can never stall upstream reads.
+     * - Allows the WebView to seamlessly re-attach after background suspension without losing the
+     *   upstream Cockpit session or open PTY shell channels.
+     */
+    private final class PersistentCockpitSession {
+        private final TargetConfig cfg;
+        private final String hostLabel;
+        private final Socket upstream;
+        private final BufferedInputStream upIn;
+        private final OutputStream upOut;
+        private final Object upWriteLock = new Object();
+        private final SecureRandom rng = new SecureRandom();
+
+        private final AtomicBoolean upstreamAlive = new AtomicBoolean(true);
+        private final AtomicBoolean manualShutdown = new AtomicBoolean(false);
+        private final AtomicLong lastUpstreamInboundMs = new AtomicLong(System.currentTimeMillis());
+        private final AtomicLong lastProbeSentMs = new AtomicLong(0L);
+
+        private volatile boolean upstreamInitialized = false;
+        private volatile byte[] cachedServerInitPayload = null;
+
+        private final Object clientLock = new Object();
+        private volatile AttachedClient currentClient = null;
+        private final Deque<WsFrame> detachedQueue = new ArrayDeque<>();
+        private int detachedQueueBytes = 0;
+
+        private Thread upstreamReaderThread;
+        private Thread watchdogThread;
+
+        private final class AttachedClient {
+            final Socket socket;
+            final BufferedInputStream in;
+            final OutputStream out;
+            final AtomicBoolean active = new AtomicBoolean(true);
+            final Object queueLock = new Object();
+            final Deque<WsFrame> outQueue = new ArrayDeque<>();
+            int outQueueBytes = 0;
+            Thread readerThread;
+            Thread writerThread;
+
+            AttachedClient(Socket socket, BufferedInputStream in, OutputStream out) {
+                this.socket = socket;
+                this.in = in;
+                this.out = out;
+            }
+
+            void enqueue(WsFrame frame) {
+                if (!active.get()) return;
+                synchronized (queueLock) {
+                    int sz = frame.payload != null ? frame.payload.length : 0;
+                    while (outQueueBytes + sz > MAX_CLIENT_QUEUE_BYTES && !outQueue.isEmpty()) {
+                        WsFrame dropped = outQueue.pollFirst();
+                        if (dropped != null && dropped.payload != null) {
+                            outQueueBytes -= dropped.payload.length;
+                        }
+                    }
+                    outQueue.addLast(frame);
+                    outQueueBytes += sz;
+                    queueLock.notifyAll();
+                }
+            }
+
+            void detach(boolean sendCloseFrame) {
+                if (!active.compareAndSet(true, false)) return;
+                if (sendCloseFrame) {
+                    try {
+                        writeWsFrame(out, 0x8, new byte[0], false, rng);
+                    } catch (Exception ignored) {
+                    }
+                }
+                synchronized (queueLock) {
+                    queueLock.notifyAll();
+                }
+                safeClose(socket);
+                synchronized (clientLock) {
+                    if (currentClient == this) {
+                        currentClient = null;
+                    }
+                }
+            }
+        }
+
+        PersistentCockpitSession(
+                TargetConfig cfg,
+                String hostLabel,
+                Socket upstream,
+                BufferedInputStream upIn,
+                OutputStream upOut
+        ) {
+            this.cfg = cfg;
+            this.hostLabel = hostLabel != null && !hostLabel.isEmpty() ? hostLabel : "Cockpit";
+            this.upstream = upstream;
+            this.upIn = upIn;
+            this.upOut = upOut;
+        }
+
+        boolean isUpstreamAlive() {
+            return upstreamAlive.get();
+        }
+
+        boolean isClientAttached() {
+            AttachedClient c = currentClient;
+            return c != null && c.active.get();
+        }
+
+        long getLastUpstreamInboundMs() {
+            return lastUpstreamInboundMs.get();
+        }
+
+        boolean matchesTarget(TargetConfig other) {
+            if (other == null) return false;
+            boolean sameOrigin = cfg.originHeader.equals(other.originHeader)
+                    && cfg.basePath.equals(other.basePath);
+            boolean thisFwd = cfg.forwardProxyHost != null;
+            boolean otherFwd = other.forwardProxyHost != null;
+            if (thisFwd != otherFwd) return false;
+            if (thisFwd) {
+                if (!cfg.forwardProxyHost.equals(other.forwardProxyHost)
+                        || cfg.forwardProxyPort != other.forwardProxyPort
+                        || !cfg.forwardProxyScheme.equals(other.forwardProxyScheme)) {
+                    return false;
+                }
+            }
+            return sameOrigin;
+        }
+
+        void startWithInitialClient(Socket client, BufferedInputStream clientIn, OutputStream clientOut) {
+            attachClient(client, clientIn, clientOut, false);
+
+            upstreamReaderThread = new Thread(this::upstreamReaderLoop, "HelmCockpitUpRead");
+            upstreamReaderThread.setDaemon(true);
+            upstreamReaderThread.start();
+
+            watchdogThread = new Thread(this::watchdogLoop, "HelmCockpitWatchdog");
+            watchdogThread.setDaemon(true);
+            watchdogThread.start();
+        }
+
+        void attachClient(
+                Socket client,
+                BufferedInputStream clientIn,
+                OutputStream clientOut,
+                boolean replayState
+        ) {
+            AttachedClient next = new AttachedClient(client, clientIn, clientOut);
+            AttachedClient prev;
+            List<WsFrame> replayFrames = new ArrayList<>();
+
+            synchronized (clientLock) {
+                prev = currentClient;
+                currentClient = next;
+                if (replayState) {
+                    byte[] initBytes = cachedServerInitPayload;
+                    if (initBytes != null) {
+                        replayFrames.add(new WsFrame(true, 0x1, initBytes));
+                    }
+                    while (!detachedQueue.isEmpty()) {
+                        replayFrames.add(detachedQueue.pollFirst());
+                    }
+                    detachedQueueBytes = 0;
+                }
+            }
+
+            if (prev != null) {
+                prev.detach(false);
+            }
+
+            for (WsFrame f : replayFrames) {
+                next.enqueue(f);
+            }
+
+            next.writerThread = new Thread(() -> clientWriterLoop(next), "HelmCockpitCliWrite");
+            next.writerThread.setDaemon(true);
+            next.writerThread.start();
+
+            next.readerThread = new Thread(() -> clientReaderLoop(next), "HelmCockpitCliRead");
+            next.readerThread.setDaemon(true);
+            next.readerThread.start();
+        }
+
+        void sendNativeProbeAsync() {
+            executor.execute(() -> {
+                if (!upstreamAlive.get()) return;
+                try {
+                    byte[] cockpitPing = "\n{\"command\":\"ping\",\"helm_probe\":1}".getBytes(StandardCharsets.UTF_8);
+                    sendUpstreamFrame(0x1, cockpitPing);
+                    sendUpstreamFrame(0x9, new byte[0]);
+                    lastProbeSentMs.set(System.currentTimeMillis());
+                } catch (IOException e) {
+                    handleUpstreamDead("Network probe failed: " + e.getMessage());
+                }
+            });
+        }
+
+        void shutdownUpstream(boolean isManual, String reason) {
+            if (isManual) {
+                manualShutdown.set(true);
+            }
+            if (!upstreamAlive.compareAndSet(true, false)) {
+                return;
+            }
+            if (watchdogThread != null) {
+                watchdogThread.interrupt();
+            }
+            try {
+                if (isManual) {
+                    sendUpstreamFrame(0x8, new byte[0]);
+                }
+            } catch (Exception ignored) {
+            }
+            safeClose(upstream);
+            AttachedClient c = currentClient;
+            if (c != null) {
+                c.detach(true);
+            }
+            if (!isManual) {
+                reportUnexpectedDisconnect(reason);
+            }
+        }
+
+        private void sendUpstreamFrame(int opcode, byte[] payload) throws IOException {
+            synchronized (upWriteLock) {
+                if (!upstreamAlive.get()) {
+                    throw new IOException("Upstream closed");
+                }
+                writeWsFrame(upOut, opcode, payload, true, rng);
+            }
+        }
+
+        private void dispatchToClientOrBuffer(WsFrame frame) {
+            synchronized (clientLock) {
+                AttachedClient c = currentClient;
+                if (c != null && c.active.get()) {
+                    c.enqueue(frame);
+                    return;
+                }
+                int sz = frame.payload != null ? frame.payload.length : 0;
+                while (detachedQueueBytes + sz > MAX_CLIENT_QUEUE_BYTES && !detachedQueue.isEmpty()) {
+                    WsFrame dropped = detachedQueue.pollFirst();
+                    if (dropped != null && dropped.payload != null) {
+                        detachedQueueBytes -= dropped.payload.length;
+                    }
+                }
+                detachedQueue.addLast(frame);
+                detachedQueueBytes += sz;
+            }
+        }
+
+        private void handleUpstreamDead(String reason) {
+            if (manualShutdown.get()) {
+                upstreamAlive.set(false);
+                safeClose(upstream);
+                return;
+            }
+            if (!upstreamAlive.compareAndSet(true, false)) {
+                return;
+            }
+            if (watchdogThread != null) {
+                watchdogThread.interrupt();
+            }
+            safeClose(upstream);
+            AttachedClient c = currentClient;
+            if (c != null) {
+                c.detach(true);
+            }
+            reportUnexpectedDisconnect(reason);
+        }
+
+        private void reportUnexpectedDisconnect(String reason) {
+            String cleanReason = (reason != null && !reason.trim().isEmpty())
+                    ? reason.trim()
+                    : "Cockpit connection lost";
+            lastUpstreamError = cleanReason;
+            boolean shouldNotify = false;
+            synchronized (persistentLock) {
+                if (activePersistentSession == this) {
+                    activePersistentSession = null;
+                    persistentState = STATE_DISCONNECTED;
+                    persistentDisconnectReason = cleanReason;
+                    lastPersistentInboundMs = lastUpstreamInboundMs.get();
+                    shouldNotify = true;
+                }
+            }
+            if (shouldNotify) {
+                notifySessionState(STATE_DISCONNECTED, hostLabel, cleanReason);
+            }
+        }
+
+        private void upstreamReaderLoop() {
+            int fragOpcode = -1;
+            ByteArrayOutputStream fragBuf = null;
+            try {
+                while (upstreamAlive.get()) {
+                    WsFrame frame = readWsFrame(upIn);
+                    if (frame == null) {
+                        handleUpstreamDead("Server closed Cockpit connection");
+                        return;
+                    }
+                    long now = System.currentTimeMillis();
+                    lastUpstreamInboundMs.set(now);
+                    lastPersistentInboundMs = now;
+
+                    // Control frames may be interleaved inside fragmented messages per RFC 6455
+                    if (frame.opcode == 0x9) {
+                        // RFC 6455 Ping -> reply Pong natively
+                        try {
+                            sendUpstreamFrame(0xA, frame.payload);
+                        } catch (IOException e) {
+                            handleUpstreamDead("Failed to reply to WebSocket ping");
+                            return;
+                        }
+                        continue;
+                    }
+                    if (frame.opcode == 0xA) {
+                        // RFC 6455 Pong -> absorb natively (never leak unsolicited pongs to WebView)
+                        continue;
+                    }
+                    if (frame.opcode == 0x8) {
+                        handleUpstreamDead("Cockpit server closed session");
+                        return;
+                    }
+
+                    int msgOpcode;
+                    byte[] msgPayload;
+                    if (frame.opcode == 0x0) {
+                        if (fragBuf == null) continue;
+                        if (fragBuf.size() + frame.payload.length > MAX_WS_MESSAGE_BYTES) {
+                            throw new IOException("Fragmented WebSocket message exceeded limit");
+                        }
+                        fragBuf.write(frame.payload);
+                        if (!frame.fin) continue;
+                        msgOpcode = fragOpcode;
+                        msgPayload = fragBuf.toByteArray();
+                        fragOpcode = -1;
+                        fragBuf = null;
+                    } else if (!frame.fin) {
+                        fragOpcode = frame.opcode;
+                        fragBuf = new ByteArrayOutputStream(Math.max(frame.payload.length * 2, 1024));
+                        fragBuf.write(frame.payload);
+                        continue;
+                    } else {
+                        msgOpcode = frame.opcode;
+                        msgPayload = frame.payload;
+                    }
+
+                    if (handleUpstreamCockpitControl(msgOpcode, msgPayload)) {
+                        continue;
+                    }
+
+                    dispatchToClientOrBuffer(new WsFrame(true, msgOpcode, msgPayload));
+                }
+            } catch (IOException e) {
+                handleUpstreamDead(e.getMessage() != null ? e.getMessage() : "Upstream read error");
+            }
+        }
+
+        /**
+         * Inspects Cockpit control channel frames (`\n{...}`).
+         * Returns true if consumed natively (should not be forwarded to WebView).
+         */
+        private boolean handleUpstreamCockpitControl(int opcode, byte[] payload) {
+            if (payload == null || payload.length < 3 || payload[0] != '\n') {
+                return false;
+            }
+            if (opcode != 0x1 && opcode != 0x2) {
+                return false;
+            }
+            String jsonText = new String(payload, 1, payload.length - 1, StandardCharsets.UTF_8).trim();
+            if (!jsonText.startsWith("{")) {
+                return false;
+            }
+            try {
+                JSONObject ctrl = new JSONObject(jsonText);
+                String command = ctrl.optString("command", "");
+                if ("init".equals(command)) {
+                    upstreamInitialized = true;
+                    cachedServerInitPayload = payload;
+                    return false; // forward to client too
+                }
+                if ("ping".equals(command)) {
+                    // Always answer cockpit-ws's 5s ping natively so the tunnel stays alive
+                    // even when Android suspends Chromium WebView, without spamming WebView buffers.
+                    ctrl.put("command", "pong");
+                    byte[] pongBytes = ("\n" + ctrl.toString()).getBytes(StandardCharsets.UTF_8);
+                    try {
+                        sendUpstreamFrame(0x1, pongBytes);
+                    } catch (IOException e) {
+                        handleUpstreamDead("Failed sending Cockpit pong");
+                    }
+                    return true;
+                }
+                if ("pong".equals(command) && ctrl.has("helm_probe")) {
+                    // Absorb our own native watchdog probe reply
+                    return true;
+                }
+            } catch (Exception ignored) {
+            }
+            return false;
+        }
+
+        private void watchdogLoop() {
+            while (upstreamAlive.get()) {
+                try {
+                    Thread.sleep(5000L);
+                } catch (InterruptedException e) {
+                    break;
+                }
+                if (!upstreamAlive.get()) break;
+
+                long now = System.currentTimeMillis();
+                long idleMs = now - lastUpstreamInboundMs.get();
+                if (idleMs >= WATCHDOG_DEAD_IDLE_MS) {
+                    handleUpstreamDead("Cockpit keep-alive timed out (no response from server)");
+                    return;
+                }
+                if (idleMs >= WATCHDOG_PROBE_IDLE_MS && (now - lastProbeSentMs.get()) >= 8000L) {
+                    try {
+                        byte[] probe = "\n{\"command\":\"ping\",\"helm_probe\":1}".getBytes(StandardCharsets.UTF_8);
+                        sendUpstreamFrame(0x1, probe);
+                        sendUpstreamFrame(0x9, new byte[0]);
+                        lastProbeSentMs.set(now);
+                    } catch (IOException e) {
+                        handleUpstreamDead("Upstream tunnel unreachable");
+                        return;
+                    }
+                }
+            }
+        }
+
+        private void clientWriterLoop(AttachedClient client) {
+            try {
+                while (client.active.get() && upstreamAlive.get()) {
+                    WsFrame next;
+                    synchronized (client.queueLock) {
+                        while (client.active.get() && upstreamAlive.get() && client.outQueue.isEmpty()) {
+                            try {
+                                client.queueLock.wait(2000L);
+                            } catch (InterruptedException e) {
+                                return;
+                            }
+                        }
+                        if (!client.active.get() || !upstreamAlive.get()) return;
+                        next = client.outQueue.pollFirst();
+                        if (next != null && next.payload != null) {
+                            client.outQueueBytes = Math.max(0, client.outQueueBytes - next.payload.length);
+                        }
+                    }
+                    if (next != null) {
+                        writeWsFrame(client.out, next.opcode, next.payload, false, rng);
+                    }
+                }
+            } catch (IOException ignored) {
+                // Local WebView closed/froze: detach only, keep upstream Cockpit session alive!
+            } finally {
+                client.detach(false);
+            }
+        }
+
+        private void clientReaderLoop(AttachedClient client) {
+            int fragOpcode = -1;
+            ByteArrayOutputStream fragBuf = null;
+            try {
+                while (client.active.get() && upstreamAlive.get()) {
+                    WsFrame frame = readWsFrame(client.in);
+                    if (frame == null) {
+                        // Local WebView dropped its loopback socket (e.g. Android background suspend).
+                        // Detach locally ONLY; keep upstream Cockpit session alive!
+                        break;
+                    }
+                    if (frame.opcode == 0x9) {
+                        client.enqueue(new WsFrame(true, 0xA, frame.payload));
+                        continue;
+                    }
+                    if (frame.opcode == 0xA) {
+                        continue;
+                    }
+                    if (frame.opcode == 0x8) {
+                        // WebView closed loopback socket; detach cleanly without killing upstream.
+                        break;
+                    }
+
+                    int msgOpcode;
+                    byte[] msgPayload;
+                    if (frame.opcode == 0x0) {
+                        if (fragBuf == null) continue;
+                        if (fragBuf.size() + frame.payload.length > MAX_WS_MESSAGE_BYTES) {
+                            break;
+                        }
+                        fragBuf.write(frame.payload);
+                        if (!frame.fin) continue;
+                        msgOpcode = fragOpcode;
+                        msgPayload = fragBuf.toByteArray();
+                        fragOpcode = -1;
+                        fragBuf = null;
+                    } else if (!frame.fin) {
+                        fragOpcode = frame.opcode;
+                        fragBuf = new ByteArrayOutputStream(Math.max(frame.payload.length * 2, 1024));
+                        fragBuf.write(frame.payload);
+                        continue;
+                    } else {
+                        msgOpcode = frame.opcode;
+                        msgPayload = frame.payload;
+                    }
+
+                    // Suppress duplicate client init frames when re-attaching to an already-live upstream session
+                    if (upstreamInitialized && isClientInitFrame(msgOpcode, msgPayload)) {
+                        continue;
+                    }
+
+                    try {
+                        sendUpstreamFrame(msgOpcode, msgPayload);
+                    } catch (IOException e) {
+                        handleUpstreamDead("Upstream write failed: " + e.getMessage());
+                        break;
+                    }
+                }
+            } catch (IOException ignored) {
+                // Local WebView loopback disconnect -> detach only
+            } finally {
+                client.detach(false);
+            }
+        }
+
+        private boolean isClientInitFrame(int opcode, byte[] payload) {
+            if (payload == null || payload.length < 3 || payload[0] != '\n') return false;
+            if (opcode != 0x1 && opcode != 0x2) return false;
+            String text = new String(payload, 1, payload.length - 1, StandardCharsets.UTF_8).trim();
+            if (!text.startsWith("{")) return false;
+            try {
+                JSONObject obj = new JSONObject(text);
+                return "init".equals(obj.optString("command", ""));
+            } catch (Exception ignored) {
+                return false;
+            }
+        }
+    }
+
+    private void handleWebSocketTunnel(
+            Socket client,
+            BufferedInputStream clientIn,
+            OutputStream clientOut,
+            Socket upstream,
+            TargetConfig cfg,
+            String method,
+            String upstreamPath,
+            String httpVersion,
+            List<String[]> rawHeaders,
+            Map<String, String> headerMap,
+            String corsOrigin
+    ) throws IOException {
+        String reqStr = buildUpstreamWsUpgradeRequest(cfg, method, upstreamPath, httpVersion, rawHeaders, headerMap);
         OutputStream upOut = upstream.getOutputStream();
-        upOut.write(outReq.toString().getBytes(StandardCharsets.ISO_8859_1));
+        upOut.write(reqStr.getBytes(StandardCharsets.ISO_8859_1));
         upOut.flush();
 
         BufferedInputStream upIn = new BufferedInputStream(upstream.getInputStream());
@@ -1167,79 +2149,19 @@ public class CockpitLoopbackProxy {
             return;
         }
 
-        // Disable read timeouts and enable OS-level TCP keepalive for persistent WebSocket tunnels
-        client.setSoTimeout(0);
-        upstream.setSoTimeout(0);
-        try {
-            client.setKeepAlive(true);
-            client.setTcpNoDelay(true);
-        } catch (Exception ignored) {
-        }
-        try {
-            upstream.setKeepAlive(true);
-            upstream.setTcpNoDelay(true);
-        } catch (Exception ignored) {
-        }
+        configureSocketForTunnel(client);
+        configureSocketForTunnel(upstream);
 
-        final Object upWriteLock = new Object();
         final AtomicBoolean tunnelAlive = new AtomicBoolean(true);
-        final AtomicLong lastUpWriteMs = new AtomicLong(System.currentTimeMillis());
 
-        // Frame-aware client -> upstream pump so native RFC 6455 pings only ever inject cleanly between frames
+        // Clean bidirectional pass-through for secondary plugin WebSockets
         Thread pumpClientToUpstream = new Thread(() -> {
-            byte[] headerBuf = new byte[14];
-            byte[] payloadBuf = new byte[16384];
+            byte[] buf = new byte[16384];
             try {
-                while (tunnelAlive.get()) {
-                    int b0 = clientIn.read();
-                    if (b0 == -1) break;
-                    int b1 = clientIn.read();
-                    if (b1 == -1) break;
-
-                    boolean masked = (b1 & 0x80) != 0;
-                    int len7 = b1 & 0x7F;
-                    int hdrLen = 2;
-                    headerBuf[0] = (byte) b0;
-                    headerBuf[1] = (byte) b1;
-
-                    long payloadLen;
-                    if (len7 < 126) {
-                        payloadLen = len7;
-                    } else if (len7 == 126) {
-                        if (!readExactBytes(clientIn, headerBuf, 2, 2)) break;
-                        hdrLen += 2;
-                        payloadLen = ((headerBuf[2] & 0xFF) << 8) | (headerBuf[3] & 0xFF);
-                    } else {
-                        if (!readExactBytes(clientIn, headerBuf, 2, 8)) break;
-                        hdrLen += 8;
-                        payloadLen = 0L;
-                        for (int i = 0; i < 8; i++) {
-                            payloadLen = (payloadLen << 8) | (headerBuf[2 + i] & 0xFFL);
-                        }
-                    }
-
-                    if (masked) {
-                        if (!readExactBytes(clientIn, headerBuf, hdrLen, 4)) break;
-                        hdrLen += 4;
-                    }
-
-                    synchronized (upWriteLock) {
-                        upOut.write(headerBuf, 0, hdrLen);
-                        long remaining = payloadLen;
-                        while (remaining > 0) {
-                            int chunk = (int) Math.min(payloadBuf.length, remaining);
-                            int n = clientIn.read(payloadBuf, 0, chunk);
-                            if (n == -1) {
-                                remaining = -1;
-                                break;
-                            }
-                            upOut.write(payloadBuf, 0, n);
-                            remaining -= n;
-                        }
-                        if (remaining < 0) break;
-                        upOut.flush();
-                        lastUpWriteMs.set(System.currentTimeMillis());
-                    }
+                int n;
+                while (tunnelAlive.get() && (n = clientIn.read(buf)) != -1) {
+                    upOut.write(buf, 0, n);
+                    upOut.flush();
                 }
             } catch (IOException ignored) {
             } finally {
@@ -1253,44 +2175,6 @@ public class CockpitLoopbackProxy {
         pumpClientToUpstream.setDaemon(true);
         pumpClientToUpstream.start();
 
-        // Native RFC 6455 Ping heartbeat (independent of Chromium WebView JS suspension in background)
-        Thread nativePingThread = new Thread(() -> {
-            SecureRandom rng = new SecureRandom();
-            byte[] mask = new byte[4];
-            byte[] pingFrame = new byte[6];
-            pingFrame[0] = (byte) 0x89; // FIN=1, opcode=0x9 (Ping)
-            pingFrame[1] = (byte) 0x80; // MASK=1, payloadLen=0
-            while (tunnelAlive.get()) {
-                try {
-                    Thread.sleep(15000);
-                } catch (InterruptedException e) {
-                    break;
-                }
-                if (!tunnelAlive.get()) break;
-                long idleMs = System.currentTimeMillis() - lastUpWriteMs.get();
-                if (idleMs < 14000) continue;
-                try {
-                    rng.nextBytes(mask);
-                    System.arraycopy(mask, 0, pingFrame, 2, 4);
-                    synchronized (upWriteLock) {
-                        if (!tunnelAlive.get()) break;
-                        upOut.write(pingFrame);
-                        upOut.flush();
-                        lastUpWriteMs.set(System.currentTimeMillis());
-                    }
-                } catch (IOException e) {
-                    tunnelAlive.set(false);
-                    try {
-                        upstream.close();
-                    } catch (Exception ignored) {
-                    }
-                    break;
-                }
-            }
-        });
-        nativePingThread.setDaemon(true);
-        nativePingThread.start();
-
         byte[] buf = new byte[16384];
         try {
             int n;
@@ -1301,7 +2185,6 @@ public class CockpitLoopbackProxy {
         } catch (IOException ignored) {
         } finally {
             tunnelAlive.set(false);
-            nativePingThread.interrupt();
             try {
                 client.shutdownOutput();
             } catch (Exception ignored) {
@@ -1312,16 +2195,6 @@ public class CockpitLoopbackProxy {
             pumpClientToUpstream.join(1000);
         } catch (InterruptedException ignored) {
         }
-    }
-
-    private boolean readExactBytes(InputStream in, byte[] dest, int offset, int count) throws IOException {
-        int readTotal = 0;
-        while (readTotal < count) {
-            int n = in.read(dest, offset + readTotal, count - readTotal);
-            if (n == -1) return false;
-            readTotal += n;
-        }
-        return true;
     }
 
     private byte[] readRequestBody(BufferedInputStream in, Map<String, String> headers) throws IOException {

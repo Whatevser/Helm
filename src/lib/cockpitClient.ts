@@ -33,7 +33,30 @@ interface HelmAndroidBridgeApi {
   ) => string;
   clearSession?: () => void;
   getLastUpstreamError?: () => string;
+  setActiveHostLabel?: (label: string) => void;
+  getPersistentSessionState?: () => string;
+  disconnectPersistentSession?: () => void;
+  probePersistentSession?: () => void;
   setKeepAliveActive?: (active: boolean, hostLabel: string) => void;
+  setDownloadKeepAliveActive?: (active: boolean, hostLabel: string) => void;
+  isIgnoringBatteryOptimizations?: () => boolean;
+  requestIgnoreBatteryOptimizations?: () => boolean;
+}
+
+export type NativeSessionStatus = 'idle' | 'connected' | 'disconnected';
+
+export interface NativePersistentSessionState {
+  state: NativeSessionStatus;
+  hostLabel: string;
+  clientAttached: boolean;
+  lastInboundAgoMs: number;
+  reason: string;
+}
+
+export interface NativeSessionStateEvent {
+  state: NativeSessionStatus;
+  hostLabel: string;
+  reason: string;
 }
 
 declare global {
@@ -43,6 +66,8 @@ declare global {
       setBasicAuth?: (host: string, username: string, password: string) => void;
       clearBasicAuth?: () => void;
     };
+    __helmNativeResumed?: () => void;
+    __helmNativeSessionState?: (rawJson: string) => void;
   }
 }
 
@@ -50,6 +75,49 @@ interface ActiveAndroidBridge {
   baseUrl: string;
   token: string;
   api: HelmAndroidBridgeApi;
+}
+
+const nativeResumeListeners = new Set<() => void>();
+const nativeSessionStateListeners = new Set<(ev: NativeSessionStateEvent) => void>();
+
+function ensureNativeLifecycleHooks() {
+  if (typeof window === 'undefined') return;
+  if (!window.__helmNativeResumed) {
+    window.__helmNativeResumed = () => {
+      nativeResumeListeners.forEach((cb) => {
+        try {
+          cb();
+        } catch {
+          // ignore listener failure
+        }
+      });
+    };
+  }
+  if (!window.__helmNativeSessionState) {
+    window.__helmNativeSessionState = (rawJson: string) => {
+      try {
+        const parsed = JSON.parse(rawJson) as Partial<NativeSessionStateEvent>;
+        const state: NativeSessionStatus =
+          parsed.state === 'connected' || parsed.state === 'disconnected'
+            ? parsed.state
+            : 'idle';
+        const ev: NativeSessionStateEvent = {
+          state,
+          hostLabel: typeof parsed.hostLabel === 'string' ? parsed.hostLabel : 'Cockpit',
+          reason: typeof parsed.reason === 'string' ? parsed.reason : '',
+        };
+        nativeSessionStateListeners.forEach((cb) => {
+          try {
+            cb(ev);
+          } catch {
+            // ignore listener failure
+          }
+        });
+      } catch {
+        // ignore malformed native event
+      }
+    };
+  }
 }
 
 export function getActiveAndroidBridge(): ActiveAndroidBridge | null {
@@ -67,9 +135,76 @@ export function clearNativeBridgeSession(): void {
   active?.api.clearSession?.();
 }
 
-export function setNativeKeepAlive(active: boolean, hostLabel = 'Cockpit'): void {
+export function setNativeDownloadKeepAlive(active: boolean, hostLabel = 'Cockpit'): void {
   const bridge = getActiveAndroidBridge();
-  bridge?.api.setKeepAliveActive?.(active, hostLabel);
+  if (bridge?.api.setDownloadKeepAliveActive) {
+    bridge.api.setDownloadKeepAliveActive(active, hostLabel);
+  } else {
+    bridge?.api.setKeepAliveActive?.(active, hostLabel);
+  }
+}
+
+export function getNativePersistentSessionState(): NativePersistentSessionState | null {
+  const bridge = getActiveAndroidBridge();
+  const raw = bridge?.api.getPersistentSessionState?.();
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<NativePersistentSessionState>;
+    const state: NativeSessionStatus =
+      parsed.state === 'connected' || parsed.state === 'disconnected' ? parsed.state : 'idle';
+    return {
+      state,
+      hostLabel: typeof parsed.hostLabel === 'string' ? parsed.hostLabel : 'Cockpit',
+      clientAttached: Boolean(parsed.clientAttached),
+      lastInboundAgoMs: typeof parsed.lastInboundAgoMs === 'number' ? parsed.lastInboundAgoMs : -1,
+      reason: typeof parsed.reason === 'string' ? parsed.reason : '',
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function probeNativePersistentSession(): void {
+  const bridge = getActiveAndroidBridge();
+  bridge?.api.probePersistentSession?.();
+}
+
+export function disconnectNativePersistentSession(): void {
+  const bridge = getActiveAndroidBridge();
+  bridge?.api.disconnectPersistentSession?.();
+}
+
+export function isAndroidBatteryUnrestricted(): boolean | null {
+  const bridge = getActiveAndroidBridge();
+  if (!bridge?.api.isIgnoringBatteryOptimizations) return null;
+  try {
+    return Boolean(bridge.api.isIgnoringBatteryOptimizations());
+  } catch {
+    return null;
+  }
+}
+
+export function requestAndroidBatteryUnrestricted(): boolean {
+  const bridge = getActiveAndroidBridge();
+  if (!bridge?.api.requestIgnoreBatteryOptimizations) return false;
+  try {
+    return Boolean(bridge.api.requestIgnoreBatteryOptimizations());
+  } catch {
+    return false;
+  }
+}
+
+export function subscribeNativeLifecycle(handlers: {
+  onResumed?: () => void;
+  onSessionState?: (ev: NativeSessionStateEvent) => void;
+}): () => void {
+  ensureNativeLifecycleHooks();
+  if (handlers.onResumed) nativeResumeListeners.add(handlers.onResumed);
+  if (handlers.onSessionState) nativeSessionStateListeners.add(handlers.onSessionState);
+  return () => {
+    if (handlers.onResumed) nativeResumeListeners.delete(handlers.onResumed);
+    if (handlers.onSessionState) nativeSessionStateListeners.delete(handlers.onSessionState);
+  };
 }
 
 export function encodeBasicAuth(username: string, password: string): string {
@@ -233,11 +368,15 @@ function configureAndroidBridge(host: HostConnection): {
     );
   }
 
+  active.api.setActiveHostLabel?.(host.label || host.hostname || 'Cockpit');
+
+  const wsUrl = `${active.baseUrl.replace(/^http:\/\//i, 'ws://')}/cockpit/socket?_helm_tok=${encodeURIComponent(active.token)}&_helm_persist=1`;
+
   if (res && res !== 'ok') {
     return {
       mode: 'android-bridge',
       httpBaseUrl: active.baseUrl,
-      wsUrl: `${active.baseUrl.replace(/^http:\/\//i, 'ws://')}/cockpit/socket?_helm_tok=${encodeURIComponent(active.token)}`,
+      wsUrl,
       bridgeToken: active.token,
       api: active.api,
       configError: res,
@@ -247,7 +386,7 @@ function configureAndroidBridge(host: HostConnection): {
   return {
     mode: 'android-bridge',
     httpBaseUrl: active.baseUrl,
-    wsUrl: `${active.baseUrl.replace(/^http:\/\//i, 'ws://')}/cockpit/socket?_helm_tok=${encodeURIComponent(active.token)}`,
+    wsUrl,
     bridgeToken: active.token,
     api: active.api,
   };
@@ -703,6 +842,13 @@ export class CockpitSocketSession {
   private seq = 1;
   private ready = false;
   private manualClose = false;
+  private detachedWhileNativeAlive = false;
+  private reattachingPromise: Promise<boolean> | null = null;
+  private lastCallbacks: {
+    onReady?: () => void;
+    onClose?: (reason?: string, wasManual?: boolean) => void;
+    onError?: (message: string) => void;
+  } = {};
   private pingTimer: number | null = null;
   private pongGraceTimer: number | null = null;
   private lastTickAt = 0;
@@ -721,18 +867,40 @@ export class CockpitSocketSession {
       onReady?: () => void;
       onClose?: (reason?: string, wasManual?: boolean) => void;
       onError?: (message: string) => void;
-    }
+    },
+    options?: { resumeExisting?: boolean }
+  ): Promise<void> {
+    this.lastCallbacks = callbacks;
+    return this.openLocalSocket(host, callbacks, Boolean(options?.resumeExisting));
+  }
+
+  private openLocalSocket(
+    host: HostConnection,
+    callbacks: {
+      onReady?: () => void;
+      onClose?: (reason?: string, wasManual?: boolean) => void;
+      onError?: (message: string) => void;
+    },
+    resumeExisting: boolean
   ): Promise<void> {
     return new Promise((resolve, reject) => {
       const transport = configureAndroidBridge(host);
       const displayWsUrl = buildCockpitWebSocketUrl(host);
+      const targetWsUrl =
+        resumeExisting && transport.mode === 'android-bridge'
+          ? `${transport.wsUrl}&_helm_resume=1`
+          : transport.wsUrl;
+
       this.manualClose = false;
+      this.detachedWhileNativeAlive = false;
       this.stopKeepalive();
       this.readyWaiters.push({ resolve, reject });
 
+      let socket: WebSocket;
       try {
-        this.ws = new WebSocket(transport.wsUrl, ['cockpit1']);
-        this.ws.binaryType = 'arraybuffer';
+        socket = new WebSocket(targetWsUrl, ['cockpit1']);
+        socket.binaryType = 'arraybuffer';
+        this.ws = socket;
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Unable to construct WebSocket';
         this.flushReadyError(new Error(msg));
@@ -741,24 +909,34 @@ export class CockpitSocketSession {
       }
 
       const openTimeout = window.setTimeout(() => {
+        if (this.ws !== socket) return;
         if (!this.ready) {
           const nativeErr = transport.api?.getLastUpstreamError?.();
           const err = new Error(
             nativeErr || `Timed out waiting for Cockpit bridge init on ${displayWsUrl}`
           );
           this.flushReadyError(err);
-          callbacks.onError?.(err.message);
-          this.close();
+          if (!resumeExisting) {
+            callbacks.onError?.(err.message);
+          }
+          try {
+            socket.close();
+          } catch {
+            // ignore close error
+          }
         }
-      }, 10000);
+      }, resumeExisting ? 5000 : 10000);
 
-      this.ws.onopen = () => {
+      socket.onopen = () => {
+        if (this.ws !== socket) return;
         this.lastMessageAt = Date.now();
-        this.sendControl({
-          command: 'init',
-          version: 1,
-          host: 'localhost',
-        });
+        if (!resumeExisting) {
+          this.sendControl({
+            command: 'init',
+            version: 1,
+            host: 'localhost',
+          });
+        }
       };
 
       const dispatchFrame = (rawFrame: string) => {
@@ -783,7 +961,8 @@ export class CockpitSocketSession {
         handler?.onData(payload);
       };
 
-      this.ws.onmessage = (event) => {
+      socket.onmessage = (event) => {
+        if (this.ws !== socket) return;
         this.markAlive();
         if (typeof event.data === 'string') {
           dispatchFrame(event.data);
@@ -794,31 +973,116 @@ export class CockpitSocketSession {
         }
       };
 
-      this.ws.onerror = () => {
+      socket.onerror = () => {
+        if (this.ws !== socket) return;
         window.clearTimeout(openTimeout);
         const nativeErr = transport.api?.getLastUpstreamError?.();
         const msg = nativeErr || `WebSocket error connecting to ${displayWsUrl}`;
         if (!this.ready) {
           this.flushReadyError(new Error(msg));
         }
-        callbacks.onError?.(msg);
+        if (!resumeExisting) {
+          callbacks.onError?.(msg);
+        }
       };
 
-      this.ws.onclose = (ev) => {
+      socket.onclose = (ev) => {
+        if (this.ws !== socket) return;
         window.clearTimeout(openTimeout);
         this.stopKeepalive();
         this.ready = false;
+        this.ws = null;
         const wasManual = this.manualClose;
-        const nativeErr = transport.api?.getLastUpstreamError?.();
+
+        // If Chromium suspended/dropped only the local 127.0.0.1 WebView socket while
+        // Helm is backgrounded, check whether the native upstream Cockpit session is
+        // still genuinely alive. If so, keep channel handlers intact for seamless re-attach!
+        if (
+          !wasManual &&
+          !resumeExisting &&
+          transport.mode === 'android-bridge' &&
+          typeof document !== 'undefined' &&
+          document.visibilityState === 'hidden'
+        ) {
+          const nativeState = getNativePersistentSessionState();
+          if (nativeState?.state === 'connected') {
+            this.detachedWhileNativeAlive = true;
+            return;
+          }
+        }
+
+        const nativeState =
+          transport.mode === 'android-bridge' ? getNativePersistentSessionState() : null;
+        const nativeErr =
+          nativeState?.state === 'disconnected' && nativeState.reason
+            ? nativeState.reason
+            : transport.api?.getLastUpstreamError?.();
         const reason = nativeErr || ev.reason || `Socket closed (code ${ev.code})`;
         this.flushReadyError(new Error(reason));
-        for (const [, handler] of this.channels) {
-          handler.onClose('disconnected');
+        if (!resumeExisting) {
+          for (const [, handler] of this.channels) {
+            handler.onClose('disconnected');
+          }
+          this.channels.clear();
+          callbacks.onClose?.(reason, wasManual);
         }
-        this.channels.clear();
-        callbacks.onClose?.(reason, wasManual);
       };
     });
+  }
+
+  isDetachedNativeAlive(): boolean {
+    return this.detachedWhileNativeAlive;
+  }
+
+  /**
+   * Re-attaches the WebView to an already-live native upstream Cockpit session after
+   * Android background suspension, preserving existing channels (e.g., an open PTY shell).
+   */
+  reattachIfDetached(host: HostConnection): Promise<boolean> {
+    if (this.isOpen()) return Promise.resolve(true);
+    if (!this.detachedWhileNativeAlive) return Promise.resolve(false);
+    if (this.reattachingPromise) return this.reattachingPromise;
+
+    const nativeState = getNativePersistentSessionState();
+    if (!nativeState || nativeState.state !== 'connected') {
+      this.handleNativeUpstreamDropped(nativeState?.reason || 'Cockpit connection lost while in background');
+      return Promise.resolve(false);
+    }
+
+    const promise = this.openLocalSocket(host, this.lastCallbacks, true)
+      .then(() => true)
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : 'Cockpit session closed while in background';
+        this.handleNativeUpstreamDropped(msg);
+        return false;
+      })
+      .finally(() => {
+        this.reattachingPromise = null;
+      });
+    this.reattachingPromise = promise;
+    return promise;
+  }
+
+  handleNativeUpstreamDropped(reason: string) {
+    if (!this.detachedWhileNativeAlive && !this.ws) return;
+    this.detachedWhileNativeAlive = false;
+    this.stopKeepalive();
+    this.ready = false;
+    if (this.ws) {
+      const old = this.ws;
+      this.ws = null;
+      try {
+        old.close();
+      } catch {
+        // ignore close failure
+      }
+    }
+    this.flushReadyError(new Error(reason));
+    for (const [, handler] of this.channels) {
+      handler.onClose('disconnected');
+    }
+    this.channels.clear();
+    this.lastCallbacks.onClose?.(reason, false);
   }
 
   private markAlive() {
@@ -1670,16 +1934,18 @@ export class CockpitSocketSession {
 
   close() {
     this.manualClose = true;
+    this.detachedWhileNativeAlive = false;
     this.stopKeepalive();
     this.ready = false;
     this.channels.clear();
     if (this.ws) {
+      const old = this.ws;
+      this.ws = null;
       try {
-        this.ws.close();
+        old.close();
       } catch {
         // ignore close failure
       }
-      this.ws = null;
     }
   }
 }

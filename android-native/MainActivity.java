@@ -12,7 +12,9 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.PowerManager;
 import android.provider.MediaStore;
+import android.provider.Settings;
 import android.util.Base64;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -878,12 +880,83 @@ public class MainActivity extends BridgeActivity {
         }
 
         @JavascriptInterface
-        public void setKeepAliveActive(boolean active, String hostLabel) {
-            if (active) {
-                HelmKeepAliveService.start(MainActivity.this, hostLabel);
-            } else {
-                HelmKeepAliveService.stop(MainActivity.this);
+        public void setActiveHostLabel(String label) {
+            if (loopbackProxy != null) {
+                loopbackProxy.setActiveHostLabel(label);
             }
+        }
+
+        @JavascriptInterface
+        public String getPersistentSessionState() {
+            if (loopbackProxy == null) {
+                return "{\"state\":\"idle\",\"hostLabel\":\"Cockpit\",\"clientAttached\":false,\"lastInboundAgoMs\":-1,\"reason\":\"\"}";
+            }
+            return loopbackProxy.getPersistentSessionStateJson();
+        }
+
+        @JavascriptInterface
+        public void disconnectPersistentSession() {
+            if (loopbackProxy != null) {
+                loopbackProxy.closePersistentSession(true, "");
+            }
+        }
+
+        @JavascriptInterface
+        public void probePersistentSession() {
+            if (loopbackProxy != null) {
+                loopbackProxy.probePersistentSessionNow();
+            }
+        }
+
+        @JavascriptInterface
+        public void setKeepAliveActive(boolean active, String hostLabel) {
+            // Cockpit socket keep-alive is driven strictly by real native socket state.
+            // This hook now only tracks active background downloads.
+            HelmKeepAliveService.setDownloadKeepAlive(MainActivity.this, active, hostLabel);
+        }
+
+        @JavascriptInterface
+        public void setDownloadKeepAliveActive(boolean active, String hostLabel) {
+            HelmKeepAliveService.setDownloadKeepAlive(MainActivity.this, active, hostLabel);
+        }
+
+        @JavascriptInterface
+        public boolean isIgnoringBatteryOptimizations() {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+                return true;
+            }
+            try {
+                PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                return pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
+            } catch (Exception e) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public boolean requestIgnoreBatteryOptimizations() {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+                return true;
+            }
+            runOnUiThread(() -> {
+                try {
+                    Intent intent = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+                    intent.setData(Uri.parse("package:" + getPackageName()));
+                    startActivity(intent);
+                } catch (Exception firstErr) {
+                    try {
+                        startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+                    } catch (Exception secondErr) {
+                        try {
+                            Intent appDetails = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+                            appDetails.setData(Uri.parse("package:" + getPackageName()));
+                            startActivity(appDetails);
+                        } catch (Exception ignored) {
+                        }
+                    }
+                }
+            });
+            return true;
         }
     }
 
@@ -1066,12 +1139,20 @@ public class MainActivity extends BridgeActivity {
         String downloadJs = readAssetText("helm-download-bridge.js");
         String fallbackCss = readAssetText("helm-mobile-fallback.css");
 
-        loopbackProxy = new CockpitLoopbackProxy(semanticJs, downloadJs, fallbackCss);
-        try {
-            loopbackProxy.start();
-        } catch (IOException e) {
-            loopbackProxy = null;
-        }
+        loopbackProxy = HelmKeepAliveService.ensureProxy(this, semanticJs, downloadJs, fallbackCss);
+        HelmKeepAliveService.setUiBridge((state, hostLabel, reason) -> {
+            try {
+                JSONObject obj = new JSONObject();
+                obj.put("state", state);
+                obj.put("hostLabel", hostLabel);
+                obj.put("reason", reason);
+                String quoted = JSONObject.quote(obj.toString());
+                notifyMainWebView(
+                        "window.__helmNativeSessionState && window.__helmNativeSessionState(" + quoted + ");"
+                );
+            } catch (Exception ignored) {
+            }
+        });
 
         super.onCreate(savedInstanceState);
 
@@ -1158,7 +1239,14 @@ public class MainActivity extends BridgeActivity {
     }
 
     @Override
+    public void onResume() {
+        super.onResume();
+        notifyMainWebView("window.__helmNativeResumed && window.__helmNativeResumed();");
+    }
+
+    @Override
     public void onDestroy() {
+        HelmKeepAliveService.setUiBridge(null);
         if (downloadCancelReceiver != null) {
             try {
                 unregisterReceiver(downloadCancelReceiver);
@@ -1166,8 +1254,6 @@ public class MainActivity extends BridgeActivity {
             }
             downloadCancelReceiver = null;
         }
-        HelmNotificationHelper.clearAllActiveOnDestroy(this);
-        HelmKeepAliveService.stop(this);
         downloadExecutor.shutdownNow();
         for (AtomicBoolean flag : activeDownloadCancels.values()) {
             flag.set(true);
@@ -1184,9 +1270,14 @@ public class MainActivity extends BridgeActivity {
             pluginWebView.destroy();
             pluginWebView = null;
         }
-        if (loopbackProxy != null) {
-            loopbackProxy.stop();
-            loopbackProxy = null;
+        // Only tear down the shared persistent session if the user explicitly exited the Activity;
+        // configuration changes or OS Activity reclamation keep the foreground service session alive.
+        if (isFinishing() && !isChangingConfigurations()) {
+            HelmNotificationHelper.clearAllActiveOnDestroy(this);
+            if (loopbackProxy != null) {
+                loopbackProxy.closePersistentSession(true, "");
+            }
+            HelmKeepAliveService.stop(this);
         }
         super.onDestroy();
     }

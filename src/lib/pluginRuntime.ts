@@ -32,7 +32,7 @@ interface HelmPluginRuntimeApi {
   consumePendingNavTarget?: () => string;
 }
 
-export type NotificationNavTarget = 'terminal' | 'downloads';
+export type NotificationNavTarget = 'terminal' | 'downloads' | 'reconnect';
 
 declare global {
   interface Window {
@@ -90,7 +90,7 @@ function ensureGlobalHooksInstalled() {
 
   if (!window.__helmHandleNotificationTap) {
     window.__helmHandleNotificationTap = (target: string) => {
-      if (target === 'terminal' || target === 'downloads') {
+      if (target === 'terminal' || target === 'downloads' || target === 'reconnect') {
         notificationTapListeners.forEach((cb) => cb(target));
       }
     };
@@ -208,7 +208,7 @@ export function clearNativeShellNotification(): void {
 export function consumePendingNotificationTarget(): NotificationNavTarget | null {
   try {
     const raw = window.HelmPluginRuntime?.consumePendingNavTarget?.() || '';
-    if (raw === 'terminal' || raw === 'downloads') {
+    if (raw === 'terminal' || raw === 'downloads' || raw === 'reconnect') {
       return raw;
     }
   } catch {

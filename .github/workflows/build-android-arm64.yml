@@ -95,7 +95,8 @@ jobs:
               "android.permission.FOREGROUND_SERVICE_DATA_SYNC",
               "android.permission.WAKE_LOCK",
               "android.permission.ACCESS_NETWORK_STATE",
-              "android.permission.ACCESS_WIFI_STATE"
+              "android.permission.ACCESS_WIFI_STATE",
+              "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"
             ];
             for (const p of perms) {
               if (!manifest.includes(p)) {
